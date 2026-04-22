@@ -1,0 +1,293 @@
+---
+title: "Accelerate inference with TensorRT on Jetson"
+description: "Convert EdgeFF models to TensorRT format for optimized inference on NVIDIA Jetson, with throughput and latency benchmarks compared to standard PyTorch."
+---
+
+TensorRT is NVIDIA's inference optimization library. It takes a trained PyTorch model, analyzes its computation graph, fuses operations, selects hardware-specific kernels, and produces a compiled engine that runs significantly faster than the original PyTorch forward pass. On Jetson Orin hardware, measured speedups for EdgeFF models are approximately **2× faster inference** with nearly identical accuracy. The `exploratory/Refractoring_gpu/` directory contains several ready-to-use TensorRT example scripts, ranging from a minimal demonstration to a full sweep-aware latency benchmarking pipeline.
+
+## Why TensorRT is faster
+
+PyTorch executes operations one kernel at a time, dispatching to cuDNN or custom CUDA kernels at runtime. TensorRT's compilation step does the following:
+
+- **Layer fusion** — consecutive linear → ReLU operations are merged into a single kernel call.
+- **Kernel auto-tuning** — the compiler benchmarks multiple candidate kernels and picks the fastest for the specific batch size and GPU architecture.
+- **Precision reduction** — optional FP16 mode halves memory bandwidth and enables the Orin's tensor cores.
+- **Memory planning** — tensor buffers are pre-allocated and reused across forward passes.
+
+The result is a static, device-specific engine. Because the engine is compiled for a fixed input shape, it cannot handle variable batch sizes without recompilation — or a dynamic shape range specified at compile time.
+
+## Available example scripts
+
+All scripts live in `exploratory/Refractoring_gpu/`:
+
+<CardGroup cols={2}>
+  <Card title="tensorrt_inference_example.py" icon="play">
+    Full benchmarking script. Loads a model (or creates an untrained one), runs PyTorch and TensorRT inference side-by-side, and prints a performance comparison table. Accepts `--model-path`, `--layers`, `--batch-size`, `--num-batches`, and `--no-tensorrt`.
+  </Card>
+  <Card title="minimal_tensorrt_example.py" icon="minimize">
+    Simplest possible demonstration. Creates a model in memory, compiles it with TensorRT, runs a quick benchmark, and optionally saves the compiled engine to disk. Best starting point for understanding the compilation API.
+  </Card>
+  <Card title="simple_trt_inference.py" icon="download">
+    Downloads a trained model from a W&B run or sweep artifact, compiles it with TensorRT, and measures latency and throughput. Supports FP16 via `--fp16`. Uses `TRTWrapper` from `measure_trt_latency.py`.
+  </Card>
+  <Card title="measure_trt_latency.py" icon="chart-bar">
+    Full sweep evaluation pipeline. Iterates over all runs in a W&B sweep, compiles each model to TensorRT with dynamic batch shapes (1–512), measures latency and energy at every batch size using `TegratsMonitor`, and logs heatmaps to W&B. Falls back to ONNX + `trtexec` if `torch_tensorrt` compilation fails.
+  </Card>
+</CardGroup>
+
+## Model wrapping
+
+EdgeFF's `Net` class exposes a `predict_one_pass(x, batch_size)` method rather than a standard `forward(x)`. TensorRT compilation requires a standard `torch.nn.Module` with a `forward(x)` signature. All example scripts wrap the model before compiling:
+
+<Tabs>
+  <Tab title="Simple wrapper (fixed batch)">
+    Used in `tensorrt_inference_example.py` and `minimal_tensorrt_example.py`:
+
+    ```python
+    class InferenceWrapper(torch.nn.Module):
+        def __init__(self, model, batch_size):
+            super().__init__()
+            self.model = model
+            self.batch_size = batch_size
+
+        def forward(self, x):
+            return self.model.predict_one_pass(x, self.batch_size)
+    ```
+
+    This wrapper fixes the batch size at compile time, which is fine for single-size benchmarking.
+  </Tab>
+  <Tab title="TRTWrapper (dynamic batch, TRT-safe)">
+    Used in `measure_trt_latency.py` and `simple_trt_inference.py`. Avoids `clone()` and in-place scatter ops that Torch-TensorRT's Dynamo compiler can reject:
+
+    ```python
+    class TRTWrapper(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.model = model
+
+        def forward(self, x):
+            x = x.to(self.model.device)
+            batch = x.shape[0]
+            dtype, device = x.dtype, x.device
+
+            # Neutral overlay using concatenation (no clone/scatter)
+            prefix = torch.full((batch, 10), 0.1, dtype=dtype, device=device)
+            suffix = x[:, 10:]
+            x2 = torch.cat((prefix, suffix), dim=1)
+
+            h = x2
+            softmax_input = None
+            for layer, softmax_layer in zip(self.model.layers, self.model.softmax_layers):
+                h = layer(h)
+                softmax_input = h if softmax_input is None else torch.cat((softmax_input, h), 1)
+
+            logits, probs = softmax_layer(softmax_input)
+            return probs
+    ```
+  </Tab>
+</Tabs>
+
+## Basic conversion workflow
+
+<Steps>
+  <Step title="Install Torch-TensorRT">
+    ```bash
+    pip install torch-tensorrt
+    ```
+
+    On Jetson, verify that the installed version matches your JetPack CUDA version. If `import torch_tensorrt` raises a CUDA version error, check the [Torch-TensorRT release matrix](https://github.com/pytorch/TensorRT/releases).
+  </Step>
+
+  <Step title="Run the minimal example">
+    The fastest way to verify the setup is `minimal_tensorrt_example.py`. It requires no trained model:
+
+    ```bash
+    python minimal_tensorrt_example.py
+    ```
+
+    Expected output:
+
+    ```
+    Device: cuda
+    1. Creating model...
+       Model architecture: [784, 200, 200, 10]
+    2. Preparing example input...
+       Input shape: torch.Size([32, 784])
+    3. Wrapping model...
+    4. Testing PyTorch inference...
+       PyTorch output shape: torch.Size([32])
+    5. Compiling with TensorRT...
+       (This may take a minute...)
+       ✓ TensorRT compilation successful!
+    ...
+    8. Quick performance comparison...
+       PyTorch:   2.456 ms/batch
+       TensorRT:  1.234 ms/batch
+       Speedup:   1.99x
+    ```
+  </Step>
+
+  <Step title="Compile with torch_tensorrt.compile()">
+    The core compilation call used across all scripts:
+
+    ```python
+    import torch_tensorrt
+
+    trt_model = torch_tensorrt.compile(
+        wrapped_model,
+        inputs=[
+            torch_tensorrt.Input(
+                min_shape=example_input.shape,
+                opt_shape=example_input.shape,
+                max_shape=example_input.shape,
+                dtype=torch.float32
+            )
+        ],
+        enabled_precisions={torch.float32},   # add torch.float16 for FP16
+        workspace_size=1 << 30,               # 1 GB scratch space
+        truncate_long_and_double=True,
+    )
+    ```
+
+    For dynamic batch sizes (used by `measure_trt_latency.py`):
+
+    ```python
+    trt_input = torch_tensorrt.Input(
+        min_shape=[1,   input_dim],
+        opt_shape=[8,   input_dim],
+        max_shape=[512, input_dim],
+        dtype=torch.float32,
+    )
+    ```
+  </Step>
+
+  <Step title="Benchmark inference">
+    `tensorrt_inference_example.py` handles warmup and CUDA synchronization for accurate timing:
+
+    ```bash
+    python tensorrt_inference_example.py \
+      --model-path model/temp_ \
+      --layers "784,200,200,10" \
+      --batch-size 32 \
+      --num-batches 20
+    ```
+
+    The script runs 3 warmup iterations, then benchmarks 20 batches with `torch.cuda.synchronize()` before and after each batch for wall-clock accuracy.
+  </Step>
+
+  <Step title="Run sweep-wide TRT evaluation">
+    `measure_trt_latency.py` evaluates all models in a W&B sweep across batch sizes 1–512. Provide a YAML config (same format as `eval_config.yaml`):
+
+    ```bash
+    python measure_trt_latency.py \
+      --config eval_config.yaml \
+      --fp16 \
+      --max_batch 512 \
+      --warmup 50 \
+      --iters 200
+    ```
+
+    The script logs per-batch-size latency, throughput, and energy to W&B, and generates throughput heatmaps, latency ridge plots, and energy bar charts as W&B image artifacts.
+  </Step>
+</Steps>
+
+## Performance comparison
+
+From `TENSORRT_README.md`, on a Jetson Orin with a `[784, 200, 200, 10]` model at batch size 32:
+
+| Metric | PyTorch | TensorRT |
+|---|---|---|
+| Mean latency | 2.456 ms | 1.234 ms |
+| Throughput | 13,027 samples/sec | 25,945 samples/sec |
+| Accuracy | 98.13% | 98.13% |
+| **Speedup** | — | **1.99×** |
+
+<Note>
+Accuracy is preserved because the TensorRT engine runs the same computation in FP32. Enabling FP16 (`enabled_precisions={torch.float16, torch.float32}`) can increase speedup further at the cost of a small accuracy drop — measure this for your specific model width and dataset.
+</Note>
+
+## Saving and reloading a compiled engine
+
+```python
+# Save (minimal_tensorrt_example.py shows this pattern)
+scripted = torch.jit.script(trt_model)   # or torch.jit.trace(trt_model, dummy_input)
+torch.jit.save(scripted, "model_trt.ts")
+
+# Reload on the same device/JetPack version
+trt_model = torch.jit.load("model_trt.ts")
+```
+
+`measure_trt_latency.py` saves each compiled engine as a W&B artifact of type `trt_model` under the name `trt-model-{run_id}`.
+
+## Optimization tips
+
+<AccordionGroup>
+  <Accordion title="Use FP16 for higher throughput">
+    Add `torch.float16` to `enabled_precisions` and set the input dtype to `torch.float16`:
+
+    ```python
+    trt_model = torch_tensorrt.compile(
+        wrapped_model,
+        inputs=[torch_tensorrt.Input(..., dtype=torch.float16)],
+        enabled_precisions={torch.float16, torch.float32},
+        workspace_size=1 << 30,
+    )
+    ```
+
+    FP16 halves the memory bandwidth requirement and enables Orin tensor cores. Measure accuracy after enabling — Forward-Forward networks with small hidden layers may show minor accuracy degradation.
+  </Accordion>
+
+  <Accordion title="Match batch size to the opt_shape">
+    TensorRT builds the most optimized kernel for the `opt_shape` batch size. If you use dynamic shapes, set `opt_shape` to your most common inference batch size. Inference at other sizes within `[min, max]` still works but may be slightly slower.
+  </Accordion>
+
+  <Accordion title="Fixed shapes outperform dynamic shapes">
+    If you always infer at one batch size, use identical `min_shape`, `opt_shape`, and `max_shape` values. The compiler can apply more aggressive optimizations when the input shape is fixed.
+  </Accordion>
+
+  <Accordion title="Wider networks see larger speedups">
+    The TensorRT compilation step fuses more operations and achieves better kernel utilization on wider layers (e.g., `[784, 500, 500, 10]` vs `[784, 100, 100, 10]`). The throughput heatmaps generated by `measure_trt_latency.py` visualize this relationship across the full sweep.
+  </Accordion>
+
+  <Accordion title="Put the Jetson in performance mode">
+    Before running benchmarks, maximize clocks:
+
+    ```bash
+    sudo nvpmodel -m 0     # max power mode
+    sudo jetson_clocks     # lock clocks to maximum
+    ```
+
+    Without this, the Jetson may throttle CPU/GPU clocks based on thermal conditions, producing noisy latency measurements.
+  </Accordion>
+</AccordionGroup>
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="TensorRT compilation fails">
+    If `torch_tensorrt.compile()` raises an exception, the scripts fall back to PyTorch inference (`tensorrt_inference_example.py`) or attempt an ONNX + `trtexec` path (`measure_trt_latency.py`). Common causes:
+
+    - **Unsupported ops** — `clone()`, in-place scatter, or non-standard activations. Use `TRTWrapper` which avoids these patterns.
+    - **Version mismatch** — Torch-TensorRT version must match the installed CUDA and TensorRT library versions.
+    - **Memory** — Reduce `workspace_size` or use a smaller batch size.
+  </Accordion>
+
+  <Accordion title="CUDA out of memory">
+    Reduce `--batch-size` and check for other GPU processes:
+
+    ```bash
+    nvidia-smi
+    ```
+  </Accordion>
+
+  <Accordion title="Lower than expected speedup">
+    - Ensure the Jetson is in max performance mode (`nvpmodel` + `jetson_clocks`).
+    - Try FP16 precision.
+    - Increase batch size — larger batches amortize kernel launch overhead.
+    - Check for CPU-to-GPU data transfer bottlenecks (the input tensor should already be on GPU before the timed call).
+  </Accordion>
+</AccordionGroup>
+
+<Tip>
+Full TensorRT documentation including all CLI arguments, the ONNX fallback path, and the W&B sweep integration is in `exploratory/Refractoring_gpu/TENSORRT_README.md`.
+</Tip>

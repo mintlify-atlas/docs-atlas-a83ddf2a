@@ -1,0 +1,183 @@
+---
+title: "Deploy EdgeFF on NVIDIA Jetson devices"
+description: "Set up EdgeFF on NVIDIA Jetson Orin for edge inference, including JetPack requirements, PyTorch wheel installation, and verifying tegrastats availability."
+---
+
+EdgeFF runs on NVIDIA Jetson Orin hardware and relies on JetPack-supplied system tools — `tegrastats` and the INA3221 sysfs interface — that are not available on standard Linux or cloud hosts. This guide walks through everything needed to go from a fresh Jetson Orin board to a running EdgeFF training session with hardware monitoring active.
+
+## Prerequisites
+
+<CardGroup cols={2}>
+  <Card title="Jetson Orin module" icon="microchip">
+    Jetson AGX Orin, Orin NX, or Orin Nano. The INA3221 power sensor and `tegrastats` are Orin-specific.
+  </Card>
+  <Card title="JetPack 5.x or 6.x" icon="layer-group">
+    JetPack bundles the CUDA toolkit, cuDNN, and system monitoring utilities required by EdgeFF.
+  </Card>
+  <Card title="Python 3.8+" icon="code">
+    Use the system Python that ships with JetPack, or a virtual environment built against it.
+  </Card>
+  <Card title="Weights & Biases account" icon="chart-line">
+    EdgeFF logs all metrics — including hardware telemetry — to W&B. Set `WANDB_API_KEY` in `.env`.
+  </Card>
+</CardGroup>
+
+<Warning>
+PyTorch must be installed from NVIDIA's Jetson wheel index, **not** from PyPI. The PyPI wheel does not include the ARM CUDA backend and will silently fall back to CPU-only execution.
+</Warning>
+
+## Installation steps
+
+<Steps>
+  <Step title="Flash JetPack onto the Jetson">
+    Use NVIDIA SDK Manager on a host Ubuntu machine to flash the latest supported JetPack release onto your Jetson Orin. Confirm the install by checking the CUDA version:
+
+    ```bash
+    nvcc --version
+    ```
+  </Step>
+
+  <Step title="Install PyTorch from the NVIDIA wheel">
+    Do not run `pip install torch`. Instead, download the NVIDIA-supplied `.whl` for your JetPack version from the [NVIDIA Jetson Zoo](https://forums.developer.nvidia.com/t/pytorch-for-jetson/72048) and install it directly:
+
+    ```bash
+    # Example for JetPack 6 / PyTorch 2.x — check the Zoo page for the exact filename
+    pip install --no-cache-dir \
+      torch-2.x.x-cp310-cp310-linux_aarch64.whl
+    ```
+
+    Verify that CUDA is accessible from PyTorch:
+
+    ```bash
+    python -c "import torch; print(torch.cuda.is_available(), torch.cuda.get_device_name(0))"
+    # Expected: True  NVIDIA Orin ...
+    ```
+  </Step>
+
+  <Step title="Verify tegrastats is available">
+    `tegrastats` is installed as part of JetPack. Confirm the binary is on `PATH`:
+
+    ```bash
+    which tegrastats
+    # Expected: /usr/bin/tegrastats
+    ```
+
+    Run it manually to see a live output line:
+
+    ```bash
+    tegrastats --interval 1000
+    # RAM 2345/7772MB ... GR3D_FREQ 0% CPU [3%@729,...] VDD_IN 3456mW ...
+    ```
+
+    Press `Ctrl+C` to stop. If `tegrastats` is not found, re-flash JetPack — it cannot be installed separately.
+  </Step>
+
+  <Step title="Confirm the INA3221 sysfs path">
+    The INA3221 power sensor exposes readings through the kernel hwmon interface. Check that the sysfs node exists:
+
+    ```bash
+    ls /sys/bus/i2c/drivers/ina3221/1-0040/hwmon/
+    # Expected: hwmon0  (or hwmon1, hwmon2, etc.)
+    ```
+
+    `INA3221PowerMonitor` in `tegrats_monitor.py` uses the glob pattern `/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*` to locate this path automatically. If the glob returns no matches, the monitor falls back to tegrastats's own `VDD_IN` field.
+  </Step>
+
+  <Step title="Clone EdgeFF and install Python dependencies">
+    ```bash
+    git clone <your-edgeff-repo-url>
+    cd EdgeFF/exploratory/Refractoring_gpu
+
+    pip install wandb python-dotenv psutil torchvision scikit-learn
+    ```
+
+    Create a `.env` file in the project root with your W&B API key:
+
+    ```bash
+    echo "WANDB_API_KEY=your_key_here" > ../../.env
+    ```
+  </Step>
+
+  <Step title="Run Main.py with hardware monitoring">
+    Hardware monitoring is enabled by default (`--enable-hw-monitor` defaults to `True`). Run a training session on MNIST:
+
+    ```bash
+    python Main.py \
+      --layers "784,200,200,10" \
+      --rep-epochs 10 \
+      --softmax-epochs 10 \
+      --hw-interval-ms 500
+    ```
+
+    You should see startup messages confirming that monitoring is active:
+
+    ```
+    Found INA3221 power monitor at: /sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon0
+    Started tegrastats monitoring
+    Hardware monitoring enabled.
+    ```
+
+    To disable monitoring on a non-Jetson machine:
+
+    ```bash
+    python Main.py --enable-hw-monitor=False
+    ```
+  </Step>
+</Steps>
+
+## CLI arguments reference
+
+The following arguments in `Main.py` are relevant to Jetson setup and hardware monitoring:
+
+| Argument | Default | Description |
+|---|---|---|
+| `--enable-hw-monitor` | `True` | Enable tegrastats + INA3221 monitoring when available |
+| `--hw-interval-ms` | `500` | tegrastats polling interval in milliseconds |
+| `--no-cuda` | `False` | Force CPU execution (pass `true` to disable GPU) |
+| `--dataset` | `MNIST` | One of `MNIST`, `FMNIST`, `SVHN`, `CIFAR10` |
+| `--layers` | `784,100,100,100` | Comma-separated layer sizes; first value must match dataset input dim |
+
+<Note>
+`Main.py` automatically adjusts the first layer dimension if it does not match the chosen dataset. For example, switching to `CIFAR10` requires a first-layer size of `3072`; the script will print a warning and correct the value if it detects a mismatch.
+</Note>
+
+## Dataset input dimensions
+
+<Tabs>
+  <Tab title="Grayscale (784)">
+    Use `--layers "784,..."` for MNIST and Fashion-MNIST. Images are 28×28×1, flattened to 784.
+
+    ```bash
+    python Main.py --dataset MNIST --layers "784,200,200,10"
+    python Main.py --dataset FMNIST --layers "784,200,200,10"
+    ```
+  </Tab>
+  <Tab title="Color (3072)">
+    Use `--layers "3072,..."` for SVHN and CIFAR10. Images are 32×32×3, flattened to 3072.
+
+    ```bash
+    python Main.py --dataset CIFAR10 --layers "3072,500,500,10"
+    python Main.py --dataset SVHN   --layers "3072,500,500,10"
+    ```
+  </Tab>
+</Tabs>
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="tegrastats: command not found">
+    This tool is bundled with JetPack and cannot be installed via `apt` or `pip`. If it is missing, the JetPack installation is incomplete. Re-flash the device using NVIDIA SDK Manager. EdgeFF will still train without it — hardware monitoring will simply be skipped — but you will not get power or temperature metrics.
+  </Accordion>
+
+  <Accordion title="INA3221 glob returns no matches">
+    The INA3221 sysfs node (`/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*`) is only present on Jetson Orin modules where the sensor is wired to I2C address `0x40`. Some carrier boards or custom designs may use a different address. In that case, `INA3221PowerMonitor` will print `INA3221 power monitor not found` and `TegratsMonitor` will fall back to parsing the `VDD_IN` field directly from tegrastats output.
+  </Accordion>
+
+  <Accordion title="CUDA not available after installing PyTorch">
+    If `torch.cuda.is_available()` returns `False`, you installed the PyPI wheel instead of the NVIDIA Jetson wheel. Uninstall it (`pip uninstall torch`) and reinstall from the NVIDIA Jetson Zoo link for your JetPack version.
+  </Accordion>
+
+  <Accordion title="WANDB_API_KEY not set warning">
+    `Main.py` loads a `.env` file from the EdgeFF project root (three directories above `Main.py`). If the file is missing or the key is absent, W&B will prompt for manual authentication. Create the file at `EdgeFF/.env` with the line `WANDB_API_KEY=your_key_here`.
+  </Accordion>
+</AccordionGroup>

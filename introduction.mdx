@@ -1,0 +1,84 @@
+---
+title: "EdgeFF: Forward-Forward learning without backprop"
+description: "EdgeFF is a PyTorch implementation of Hinton's Forward-Forward algorithm — local layer training without backpropagation, with Jetson hardware monitoring and W&B integration."
+---
+
+EdgeFF is a GPU-optimized PyTorch implementation of Geoffrey Hinton's Forward-Forward (FF) algorithm — a biologically-plausible alternative to backpropagation that trains each layer locally using a "goodness" objective. Instead of computing gradients through the entire network, EdgeFF trains representation layers by contrasting positive samples (correct labels embedded in the input) against negative samples (wrong labels embedded), then attaches a softmax classifier on top. This makes it well-suited for resource-constrained edge hardware like NVIDIA Jetson devices, where memory bandwidth and power budgets are tight.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="bolt" href="/quickstart">
+    Train your first FF network on MNIST in under 10 minutes.
+  </Card>
+  <Card title="Forward-Forward algorithm" icon="brain" href="/concepts/forward-forward-algorithm">
+    Understand goodness objectives, positive/negative samples, and local layer training.
+  </Card>
+  <Card title="Training overview" icon="chart-line" href="/training/overview">
+    Configure datasets, hyperparameters, and W&B sweeps.
+  </Card>
+  <Card title="Jetson setup" icon="microchip" href="/edge/jetson-setup">
+    Deploy and monitor EdgeFF on NVIDIA Jetson edge devices.
+  </Card>
+</CardGroup>
+
+## How it differs from backpropagation
+
+Standard neural network training passes a loss signal backwards through every layer via the chain rule. The Forward-Forward algorithm replaces this single backward pass with two forward passes:
+
+1. **Positive pass** — each input is augmented with its correct label (one-hot encoded into the first 10 pixels) and the network learns to produce high goodness: `mean(activations²)`.
+2. **Negative pass** — each input is augmented with a randomly chosen incorrect label and the network learns to produce low goodness below a threshold.
+
+Because gradients only travel within a single layer during training, there is no vanishing gradient problem and no need to store the full computation graph in memory. Layers can in principle be trained in parallel or streamed through limited memory, which is the core advantage for edge deployment.
+
+## Two-phase training
+
+EdgeFF separates training into two sequential phases, both implemented in `Train.py`:
+
+**Phase 1 — Representation layers (`Net`, `Layer`)**: Each `Layer` (an `nn.Linear` with ReLU and L2 normalisation) trains independently using the goodness-based contrastive loss. The Adam optimiser runs for `--rep-epochs` epochs over mini-batches.
+
+**Phase 2 — Softmax layers (`SoftmaxLayer`)**: After representation learning, a `SoftmaxLayer` (linear + softmax + cross-entropy) is attached to the cumulative activations of all hidden layers up to that point. Inputs use a neutral label embedding (pixels set to 0.1) so the classifier sees label-free representations. Training runs for `--softmax-epochs` epochs.
+
+At inference time, `predict_one_pass` feeds a neutrally-labelled input through all layers and takes the argmax of the final softmax output. An optional early-exit mode (`light_predict_one_sample`) stops at the first layer that exceeds a confidence threshold derived from the validation set's goodness distribution.
+
+## Project structure
+
+| File | Purpose |
+|------|---------|
+| `Main.py` | Entry point — training orchestrator with CLI arguments and W&B sweep support |
+| `Train.py` | Core classes: `Net`, `Layer`, `SoftmaxLayer`, and training logic |
+| `Evaluation.py` | Evaluation functions reporting F1-score and accuracy for train/val/test sets |
+| `tools.py` | Analysis utilities for confidence and goodness distributions |
+| `tegrats_monitor.py` | Hardware monitoring for Jetson devices (power, temperature, GPU%) |
+| `eval.py` | Batch inference evaluation of saved models from W&B |
+| `eval_variance.py` | Variance analysis — GPU/CPU comparison, violin plots, throughput curves |
+| `analysis.py` | Visualisation and heatmap generation from W&B run data |
+| `run_sweep.py` | W&B hyperparameter sweep launcher |
+| `test_gpu_setup.py` | GPU environment verification utility |
+
+### Configuration files
+
+| File | Purpose |
+|------|---------|
+| `sweep_config.yaml` | Full grid search config (multi-dataset, seeds) |
+| `sweep_width_config.yaml` | Width-focused sweep config |
+| `eval_config.yaml` | Inference evaluation settings |
+| `eval_variance_config.yaml` | Variance analysis settings (GPU/CPU, batch sizes) |
+| `analysis_config.yaml` | Visualisation and analysis settings |
+
+## Weights & Biases integration
+
+Every training run is tracked automatically with [Weights & Biases](https://wandb.ai). `Main.py` calls `wandb.init` before training begins and logs:
+
+- Per-epoch sample validation accuracy for both phases
+- Final accuracy, F1-score, and error on train/val/test splits
+- Trained model checkpoints as W&B artifacts
+- Source code (`Main.py`, `Train.py`, `Evaluation.py`, `tools.py`) as a versioned code artifact
+
+Hyperparameter sweeps are supported natively via `run_sweep.py` and `sweep_config.yaml`. When a sweep agent runs `Main.py`, the sweep configuration overrides CLI arguments automatically.
+
+## Jetson hardware monitoring
+
+On NVIDIA Jetson devices, EdgeFF can log real-time power draw, temperature, and GPU utilisation alongside inference metrics. The `tegrats_monitor.py` module wraps the `tegrastats` CLI tool and the INA3221 sysfs interface. If `tegrastats` is not present (for example, on a desktop GPU), the monitor is silently skipped and training proceeds normally.
+
+<Note>
+Hardware monitoring requires `tegrastats` to be available in `PATH`. On non-Jetson hardware the `--enable-hw-monitor` flag has no effect.
+</Note>

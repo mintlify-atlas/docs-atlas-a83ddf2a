@@ -1,0 +1,191 @@
+---
+title: "InferenceMetrics — energy and latency calculator"
+description: "API reference for InferenceMetrics — collects timestamped VDD_IN power samples and computes per-sample energy (mJ) and latency (ms) for a single inference window."
+---
+
+`InferenceMetrics` is a lightweight helper object that brackets a single inference batch in time. You mark the start time when you begin the forward pass, the background monitoring thread appends power samples as they arrive, and you call `calculate_metrics` with the batch size after the pass finishes. The result is a flat dictionary with total and per-sample energy and latency, ready to log directly to Weights & Biases. In normal usage you never construct `InferenceMetrics` directly — `TegratsMonitor.start_inference_measurement` creates and returns one for you.
+
+---
+
+## Constructor
+
+### `__init__`
+
+```python tegrats_monitor.py
+class InferenceMetrics:
+    def __init__(self):
+        self.start_time = None    # set by TegratsMonitor.start_inference_measurement
+        self.end_time = None      # set by TegratsMonitor.stop_inference_measurement
+        self.power_samples = []   # list of (timestamp, power_mw) tuples
+```
+
+No parameters. `start_time` and `end_time` are Unix timestamps (seconds since epoch, as returned by `time.time()`). `power_samples` is a list of `(float, float)` tuples populated by `add_power_sample`.
+
+---
+
+## Methods
+
+### `add_power_sample`
+
+Appends a single timestamped power reading to the internal sample list. Called by `TegratsMonitor`'s monitor loop on every tegrastats tick while `self.inference_metrics` is set.
+
+```python tegrats_monitor.py
+def add_power_sample(self, timestamp, power_mw):
+    self.power_samples.append((timestamp, power_mw))
+```
+
+<ParamField path="timestamp" type="float" required>
+  Unix timestamp of the power reading, as returned by `time.time()`. Must be in the same time base as `start_time` and `end_time`.
+</ParamField>
+
+<ParamField path="power_mw" type="float" required>
+  Total board power in milliwatts at the given timestamp. Sourced from `VDD_IN_power_mw` — the INA3221 channel 1 reading or, when the INA3221 is not available, the `VDD_IN` field parsed from `tegrastats` text output.
+</ParamField>
+
+---
+
+### `calculate_metrics`
+
+Identifies the power samples that fall within the `[start_time, end_time]` window, averages them to estimate mean power during the inference pass, and multiplies by elapsed time to compute total energy. Returns `None` if the object is in an incomplete state.
+
+```python tegrats_monitor.py
+def calculate_metrics(self, batch_size):
+    if not self.start_time or not self.end_time or not self.power_samples:
+        return None
+
+    relevant_samples = [
+        (ts, power) for ts, power in self.power_samples
+        if self.start_time <= ts <= self.end_time
+    ]
+
+    if not relevant_samples:
+        # If no samples fall within the window, use the nearest before/after
+        before = [s for s in self.power_samples if s[0] <= self.start_time]
+        after  = [s for s in self.power_samples if s[0] >= self.end_time]
+
+        if before and after:
+            relevant_samples = [before[-1], after[0]]
+        elif before:
+            relevant_samples = [before[-1]]
+        elif after:
+            relevant_samples = [after[0]]
+
+    if not relevant_samples:
+        return None
+
+    avg_power_mw = sum(p for _, p in relevant_samples) / len(relevant_samples)
+    latency_s    = self.end_time - self.start_time
+    latency_ms   = latency_s * 1000.0
+    total_energy_mj = avg_power_mw * latency_s
+
+    return {
+        'inference/total_batch_latency_ms':      latency_ms,
+        'inference/latency_per_sample_ms':       latency_ms   / batch_size,
+        'inference/total_batch_energy_mj':       total_energy_mj,
+        'inference/energy_per_sample_mj':        total_energy_mj / batch_size,
+        'inference/avg_power_during_inference_mw': avg_power_mw,
+        'inference/batch_size':                  batch_size,
+        'inference/num_power_samples':           len(relevant_samples),
+    }
+```
+
+<ParamField path="batch_size" type="int" required>
+  Number of samples in the inference batch. Used to divide total latency and total energy into per-sample figures. Must be greater than zero.
+</ParamField>
+
+#### Return value
+
+Returns `None` when:
+- `start_time` or `end_time` is `None` (measurement was not properly bracketed), or
+- `power_samples` is empty (the monitor thread had not yet received any readings), or
+- after edge-case resolution, no samples can be found on either side of the window.
+
+<ResponseField name="metrics" type="dict or None">
+  A flat dictionary with the following keys when the calculation succeeds:
+
+  <Expandable title="dict keys">
+    <ResponseField name="inference/total_batch_latency_ms" type="float">
+      Wall-clock time from `start_time` to `end_time` in milliseconds. Equals `(end_time - start_time) * 1000`.
+    </ResponseField>
+    <ResponseField name="inference/latency_per_sample_ms" type="float">
+      `total_batch_latency_ms / batch_size`. Average time spent per sample in the batch.
+    </ResponseField>
+    <ResponseField name="inference/total_batch_energy_mj" type="float">
+      `avg_power_mw * latency_s`. Total energy consumed during the batch in millijoules. Assumes constant average power over the inference window.
+    </ResponseField>
+    <ResponseField name="inference/energy_per_sample_mj" type="float">
+      `total_batch_energy_mj / batch_size`. Average energy consumed per sample in millijoules.
+    </ResponseField>
+    <ResponseField name="inference/avg_power_during_inference_mw" type="float">
+      Arithmetic mean of all power samples that fall within the `[start_time, end_time]` window (or the nearest available samples when none fall inside the window).
+    </ResponseField>
+    <ResponseField name="inference/batch_size" type="int">
+      The `batch_size` argument passed to `calculate_metrics`. Recorded for traceability.
+    </ResponseField>
+    <ResponseField name="inference/num_power_samples" type="int">
+      Number of power samples used to compute `avg_power_during_inference_mw`. Useful for assessing measurement quality: a value of 1 or 2 (from the edge-case fallback) is less reliable than 5 or more.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+---
+
+## Edge case: no samples within the window
+
+When `tegrastats` polling interval is longer than the inference duration — for example, a 500 ms polling interval with a 50 ms batch — no power samples may fall strictly inside `[start_time, end_time]`. In this case `calculate_metrics` falls back to using the nearest sample before `start_time` and the nearest sample after `end_time`:
+
+```python tegrats_monitor.py
+before = [s for s in self.power_samples if s[0] <= self.start_time]
+after  = [s for s in self.power_samples if s[0] >= self.end_time]
+
+if before and after:
+    relevant_samples = [before[-1], after[0]]
+elif before:
+    relevant_samples = [before[-1]]
+elif after:
+    relevant_samples = [after[0]]
+```
+
+The result is still a valid energy estimate, but `inference/num_power_samples` will be 1 or 2, indicating lower precision.
+
+<Tip>
+  To maximise the number of in-window power samples, set `interval_ms` on `TegratsMonitor` to a value well below your expected batch latency. For a 1000-sample batch at 50 ms total latency, use `interval_ms=10` or `interval_ms=20`. The minimum useful interval is determined by the INA3221 hardware refresh rate, typically around 4–8 ms.
+</Tip>
+
+---
+
+## Usage example
+
+In practice you interact with `InferenceMetrics` only through `TegratsMonitor`:
+
+```python
+from tegrats_monitor import INA3221PowerMonitor, TegratsMonitor
+
+power_monitor = INA3221PowerMonitor()
+hw_monitor = TegratsMonitor(power_monitor=power_monitor, interval_ms=100)
+hw_monitor.start()
+
+# --- inference loop ---
+hw_monitor.start_inference_measurement()           # sets start_time, seeds samples
+predictions = model.predict_one_pass(x, batch_size=500)
+metrics = hw_monitor.stop_inference_measurement(batch_size=500)  # sets end_time, calls calculate_metrics
+# ---
+
+hw_monitor.stop()
+
+if metrics:
+    print(metrics)
+    # {
+    #   'inference/total_batch_latency_ms': 62.4,
+    #   'inference/latency_per_sample_ms': 0.1248,
+    #   'inference/total_batch_energy_mj': 312.0,
+    #   'inference/energy_per_sample_mj': 0.624,
+    #   'inference/avg_power_during_inference_mw': 5000.0,
+    #   'inference/batch_size': 500,
+    #   'inference/num_power_samples': 6,
+    # }
+```
+
+<Note>
+  `TegratsMonitor` seeds the new `InferenceMetrics` object with samples already present in `self.power_history` before the measurement window opens. This ensures that the "nearest before" fallback always has a candidate even for the very first batch, where the background thread may not have collected any samples since `start()` was called.
+</Note>

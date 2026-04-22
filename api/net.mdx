@@ -1,0 +1,358 @@
+---
+title: "Net — Forward-Forward network container"
+description: "API reference for the Net class, EdgeFF's main neural network container managing Forward-Forward layers and softmax classification heads with early-exit support."
+---
+
+`Net` is the top-level model class in EdgeFF. It composes a sequence of `Layer` objects for Forward-Forward representation learning with a paired sequence of `SoftmaxLayer` objects for classification. Each softmax head is attached to its corresponding depth and receives the concatenated activations from all prior FF layers, enabling per-layer classification and early-exit inference on resource-constrained hardware.
+
+```python
+from Train import Net
+import torch
+
+model = Net(
+    dims=[784, 500, 500],
+    device=torch.device("cuda"),
+    onehot_max_value=10.0,
+    is_color=False,
+)
+```
+
+<Note>
+  `Net` does not register its layers via `nn.ModuleList`, so standard PyTorch
+  serialization uses `torch.save(model, path)` rather than `model.state_dict()`.
+</Note>
+
+---
+
+## `__init__`
+
+```python
+Net(dims, device=None, onehot_max_value=10.0, is_color=False)
+```
+
+Constructs the network, instantiating one `Layer` per consecutive dimension pair and one `SoftmaxLayer` per hidden depth. The `SoftmaxLayer` at depth `d` receives concatenated activations from layers `1` through `d`, so its input size grows with depth.
+
+<ParamField path="dims" type="list[int]" required>
+  Ordered list of layer widths. The first element is the input dimension (784
+  for grayscale MNIST/Fashion-MNIST, 3072 for 32×32 RGB images). Each
+  subsequent element defines the hidden width of one `Layer`.
+
+  Example: `[784, 500, 500]` creates two hidden layers of width 500.
+</ParamField>
+
+<ParamField path="device" type="torch.device | None" default="None">
+  Target device for all tensors. When `None`, auto-selects CUDA if available,
+  otherwise falls back to CPU.
+</ParamField>
+
+<ParamField path="onehot_max_value" type="float" default="10.0">
+  Scalar value written into the active class pixel during label embedding.
+  Passed through to `overlay_y_on_x`.
+</ParamField>
+
+<ParamField path="is_color" type="bool" default="False">
+  Set to `True` for RGB datasets (SVHN, CIFAR-10). Controls whether label
+  embedding writes to all three color channels.
+</ParamField>
+
+**Layer construction**
+
+```python
+# From __init__: one Layer per consecutive dim pair
+for d in range(len(dims) - 1):
+    self.layers += [Layer(dims[d], dims[d + 1]).to(self.device)]
+
+# One SoftmaxLayer per hidden depth; input grows by dims[d] at each depth
+for d in range(1, len(dims)):
+    in_dim = dims[d]
+    for i in range(1, d):
+        in_dim += dims[i]
+    self.softmax_layers += [SoftmaxLayer(in_features=in_dim, out_features=10).to(self.device)]
+```
+
+---
+
+## `train`
+
+```python
+Net.train(x_pos, x_neg)
+```
+
+Trains the Forward-Forward representation layers. Positive and negative samples propagate through each `Layer` sequentially; each layer trains locally on the samples it receives and passes its detached output to the next. No gradient flows between layers.
+
+<ParamField path="x_pos" type="torch.Tensor" required>
+  Batch of positive samples with the correct one-hot label embedded in the
+  first 10 pixels. Shape `(N, input_dim)`.
+</ParamField>
+
+<ParamField path="x_neg" type="torch.Tensor" required>
+  Batch of negative samples with a randomly chosen wrong label embedded in the
+  first 10 pixels. Same shape as `x_pos`.
+</ParamField>
+
+**Example**
+
+```python
+from Train import Net, overlay_y_on_x
+import torch
+
+model = Net([784, 500, 500])
+
+# Build positive and negative batches
+x_pos = overlay_y_on_x(x_train, y_true, max_value=10.0)
+y_neg = torch.randint(0, 10, y_true.shape)
+x_neg = overlay_y_on_x(x_train, y_neg, max_value=10.0)
+
+model.train(x_pos, x_neg)
+```
+
+<Tip>
+  Call `train` inside a mini-batch loop. The reference training script uses
+  batches of 5 000 samples over 100 epochs for MNIST.
+</Tip>
+
+---
+
+## `train_softmax_layer`
+
+```python
+Net.train_softmax_layer(x_neutral, y, batch_size, dims)
+```
+
+Trains all softmax classification heads in a single call. For each head at depth `d`, it runs a forward pass through the first `d+1` FF layers using neutrally-embedded inputs (first 10 pixels set to 0.1), concatenates the activations, and performs one cross-entropy gradient step.
+
+<ParamField path="x_neutral" type="torch.Tensor" required>
+  Batch of images with neutral label embedding (first 10 pixels = 0.1). Obtain
+  via `overlay_on_x_neutral(x)`. Shape `(batch_size, input_dim)`.
+</ParamField>
+
+<ParamField path="y" type="torch.Tensor" required>
+  Integer class labels for the batch. Shape `(batch_size,)`.
+</ParamField>
+
+<ParamField path="batch_size" type="int" required>
+  Number of samples in the batch. Used to pre-allocate the concatenated
+  activation buffer.
+</ParamField>
+
+<ParamField path="dims" type="list[int]" required>
+  The same `dims` list passed to `__init__`. Used to compute slice indices when
+  writing each layer's activations into the concatenated buffer.
+</ParamField>
+
+**Example**
+
+```python
+from Train import Net, overlay_on_x_neutral
+
+model = Net([784, 500, 500])
+dims = [784, 500, 500]
+
+x_neutral = overlay_on_x_neutral(x_train)
+model.train_softmax_layer(x_neutral, y_train, batch_size=500, dims=dims)
+```
+
+<Note>
+  Softmax layers are trained in Phase 2, after representation layers are fully
+  trained in Phase 1. The FF layers are kept frozen (no optimizer step) during
+  softmax training.
+</Note>
+
+---
+
+## `predict_one_pass`
+
+```python
+Net.predict_one_pass(x, batch_size) -> torch.Tensor
+```
+
+Runs full inference through all FF layers and returns the prediction of the final softmax head. All layers are traversed unconditionally — no early exit.
+
+<ParamField path="x" type="torch.Tensor" required>
+  Raw input batch (before label embedding). The method internally applies
+  `overlay_on_x_neutral`. Shape `(N, input_dim)`.
+</ParamField>
+
+<ParamField path="batch_size" type="int" required>
+  Batch size. Accepted for API consistency; not used internally in the current
+  implementation.
+</ParamField>
+
+<ResponseField name="predictions" type="torch.Tensor">
+  Integer class predictions, one per sample. Shape `(N,)`. Computed as
+  `softmax_output.argmax(1)` from the final softmax head.
+</ResponseField>
+
+**Example**
+
+```python
+with torch.no_grad():
+    predictions = model.predict_one_pass(x_test, batch_size=len(x_test))
+
+accuracy = (predictions == y_test).float().mean()
+print(f"Test accuracy: {accuracy:.4f}")
+```
+
+---
+
+## `light_predict_one_sample`
+
+```python
+Net.light_predict_one_sample(x, confidence_mean_vec, confidence_std_vec)
+    -> (torch.Tensor, int)
+```
+
+Early-exit inference for a single sample (or small batch). After each FF layer, the method checks whether the softmax head's maximum output exceeds a per-layer confidence threshold. If it does, inference stops and the current prediction is returned. This enables power savings on edge devices by skipping unnecessary computation for easy inputs.
+
+<ParamField path="x" type="torch.Tensor" required>
+  Input sample(s). Shape `(1, input_dim)` for single-sample use, though any
+  batch size is accepted.
+</ParamField>
+
+<ParamField path="confidence_mean_vec" type="torch.Tensor | list[float]" required>
+  Per-layer mean of the maximum softmax output observed on a calibration set.
+  Typically computed by `calculate_goodness_distributions` in `tools.py`.
+  Length equals the number of FF layers.
+</ParamField>
+
+<ParamField path="confidence_std_vec" type="torch.Tensor | list[float]" required>
+  Per-layer standard deviation of the maximum softmax output. Same length as
+  `confidence_mean_vec`.
+</ParamField>
+
+<ResponseField name="predictions" type="torch.Tensor">
+  Integer class prediction(s). Shape `(N,)`, computed as
+  `softmax_output.argmax(1)`.
+</ResponseField>
+
+<ResponseField name="layers_used" type="int">
+  Number of FF layers evaluated before the confidence threshold was met. A
+  value of 1 means the first layer was sufficient; a value equal to the total
+  number of layers means no early exit occurred.
+</ResponseField>
+
+**Confidence threshold**
+
+```python
+# check_confidence logic applied at each layer i:
+threshold = confidence_mean_vec[i] - confidence_std_vec[i]
+if torch.max(softmax_output_l) > threshold:
+    return prediction, layers_used  # exit early
+```
+
+**Example**
+
+```python
+# Assume confidence stats were computed from a calibration set
+prediction, layers_used = model.light_predict_one_sample(
+    x_sample,
+    confidence_mean_vec=mean_vec,
+    confidence_std_vec=std_vec,
+)
+print(f"Predicted: {prediction.item()}, layers used: {layers_used}")
+```
+
+<Tip>
+  For bulk early-exit evaluation, loop over samples with
+  `light_predict_one_sample` and track the distribution of `layers_used` to
+  measure average compute savings.
+</Tip>
+
+---
+
+## `light_predict_analysis`
+
+```python
+Net.light_predict_analysis(x, num_layers)
+    -> (np.ndarray, np.ndarray, np.ndarray)
+```
+
+Analysis-mode inference that collects predictions, cumulative goodness, and softmax outputs at every layer. Unlike `light_predict_one_sample`, all layers are always evaluated. Use this to calibrate confidence thresholds or to study per-layer accuracy.
+
+<ParamField path="x" type="torch.Tensor" required>
+  Input batch. Shape `(N, input_dim)`.
+</ParamField>
+
+<ParamField path="num_layers" type="int" required>
+  Total number of FF layers in the network. Used to allocate result arrays.
+</ParamField>
+
+<ResponseField name="y_predicted_on_layer" type="np.ndarray">
+  Shape `(num_layers, N)`. Integer class predictions at each layer depth.
+</ResponseField>
+
+<ResponseField name="cumulative_goodness_on_layer" type="np.ndarray">
+  Shape `(num_layers, N)`. Cumulative goodness score (sum of `mean(h²)`) up to
+  and including each layer, per sample.
+</ResponseField>
+
+<ResponseField name="softmax_output_on_layer" type="np.ndarray">
+  Shape `(num_layers, N, 10)`. Raw softmax logits (before `argmax`) from each
+  softmax head, per sample.
+</ResponseField>
+
+**Example**
+
+```python
+y_pred, goodness, softmax_out = model.light_predict_analysis(x_val, num_layers=2)
+
+# Per-layer accuracy
+for layer_idx in range(2):
+    acc = (y_pred[layer_idx] == y_val.numpy()).mean()
+    print(f"Layer {layer_idx + 1} accuracy: {acc:.4f}")
+```
+
+<Note>
+  Cumulative goodness at layer `j` includes contributions from all layers `0`
+  through `j`. This matches the definition used in `tools.py` to compute
+  confidence distributions for early-exit calibration.
+</Note>
+
+---
+
+## `check_confidence`
+
+```python
+Net.check_confidence(layer_num, confidence_mean_vec, confidence_std_vec, softmax_layer_output_l)
+    -> bool
+```
+
+Evaluates whether the softmax head at a given layer is confident enough to exit early. Called internally by `light_predict_one_sample` after each layer.
+
+<ParamField path="layer_num" type="int" required>
+  Zero-based index of the current FF layer.
+</ParamField>
+
+<ParamField path="confidence_mean_vec" type="torch.Tensor | list[float]" required>
+  Per-layer mean of the maximum softmax output from calibration.
+</ParamField>
+
+<ParamField path="confidence_std_vec" type="torch.Tensor | list[float]" required>
+  Per-layer standard deviation of the maximum softmax output from calibration.
+</ParamField>
+
+<ParamField path="softmax_layer_output_l" type="torch.Tensor" required>
+  Softmax output tensor from the current layer's head. Shape `(N, 10)`.
+</ParamField>
+
+<ResponseField name="confidence_flag" type="bool">
+  `True` if `max(softmax_output) > mean[layer_num] - std[layer_num]`,
+  indicating the network is confident and inference should stop.
+  `False` otherwise.
+</ResponseField>
+
+**Implementation**
+
+```python
+def check_confidence(self, layer_num, confidence_mean_vec, confidence_std_vec, softmax_layer_output_l):
+    confidence_flag = False
+    threshold = confidence_mean_vec[layer_num] - confidence_std_vec[layer_num]
+    if torch.max(softmax_layer_output_l) > threshold:
+        confidence_flag = True
+    return confidence_flag
+```
+
+<Warning>
+  This method is not called for the final layer in `light_predict_one_sample`.
+  The loop always executes the last layer if earlier layers did not exit.
+</Warning>

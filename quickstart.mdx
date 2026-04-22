@@ -1,80 +1,134 @@
 ---
-title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+title: "Get started with EdgeFF"
+description: "Train your first Forward-Forward neural network on MNIST in under 10 minutes using EdgeFF. Covers setup, configuration, and running your first experiment."
 ---
 
-## Get started in three steps
+This guide walks you through cloning EdgeFF, installing dependencies, configuring your W&B API key, and running a full training run on MNIST. By the end you will have a trained model and a live experiment tracked in Weights & Biases.
 
-Get your documentation site running locally and make your first customization.
+## Prerequisites
 
-### Step 1: Set up your local environment
+- Python 3.13 or later
+- A CUDA-capable GPU is recommended but not required — EdgeFF falls back to CPU automatically
+- A free [Weights & Biases](https://wandb.ai) account for experiment tracking
+- (Optional) An NVIDIA Jetson device for hardware power/temperature monitoring
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+## Training your first model
 
-### Step 2: Deploy your changes
+<Steps>
+  <Step title="Clone the repository">
+    ```bash
+    git clone https://github.com/aliphys/EdgeFF.git
+    cd EdgeFF
+    ```
+  </Step>
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+  <Step title="Install dependencies">
+    Install the required packages using pip or uv:
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+    <CodeGroup>
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+    ```bash pip
+    pip install torch torchvision wandb matplotlib pandas scikit-learn python-dotenv pyyaml
+    ```
 
-### Step 3: Go live
+    ```bash uv
+    uv sync
+    ```
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+    </CodeGroup>
+
+    <Note>
+      The `pyproject.toml` at the project root pins `requires-python = ">=3.13"` and lists all dependencies. Running `uv sync` installs exactly the versions declared there.
+    </Note>
+  </Step>
+
+  <Step title="Set up your W&B API key">
+    Copy the example environment file and add your key:
+
+    ```bash
+    cp .env.example .env
+    ```
+
+    Open `.env` and replace the placeholder:
+
+    ```bash .env
+    # Get your API key from: https://wandb.ai/authorize
+    WANDB_API_KEY=your-api-key-here
+    ```
+
+    `Main.py` loads this file automatically via `python-dotenv` before calling `wandb.init`. If the key is missing, W&B will prompt for manual authentication in the terminal.
+  </Step>
+
+  <Step title="Run your first training experiment">
+    Navigate to the implementation directory and start training:
+
+    ```bash
+    cd exploratory/Refractoring_gpu
+    python Main.py --layers "784,200,200,10" --rep-epochs 10 --softmax-epochs 10 --dataset MNIST --seed 42
+    ```
+
+    This command trains a two-hidden-layer network (784 → 200 → 200 → 10) on MNIST:
+
+    - **`--layers`** — comma-separated sizes including the input dimension. Use `784` for MNIST/FMNIST and `3072` for SVHN/CIFAR10.
+    - **`--rep-epochs`** — epochs for the representation (Forward-Forward) phase.
+    - **`--softmax-epochs`** — epochs for the softmax classifier phase.
+    - **`--dataset`** — one of `MNIST`, `FMNIST`, `SVHN`, `CIFAR10`.
+    - **`--seed`** — random seed for reproducible splits and weight initialisation.
+
+    The script downloads MNIST to `./data/` on first run (about 11 MB).
+  </Step>
+
+  <Step title="View results in W&B">
+    Once training finishes, open your W&B project at [wandb.ai](https://wandb.ai) and navigate to the `edgeff` project (or the name you set with `--project`). You will find:
+
+    - Per-epoch sample validation accuracy charts for both the representation and softmax phases
+    - Final accuracy, F1-score, and error on train, validation, and test splits
+    - The saved model checkpoint and source code as versioned artifacts
+  </Step>
+</Steps>
+
+## Expected output
+
+A successful MNIST run with the command above produces terminal output similar to:
+
+```text
+Forward-Forward Training
+Using device: cuda
+CUDA device: NVIDIA GeForce RTX 3080
+Rep Epoch: 1/10 [256/50000 (1%)]
+Rep Epoch: 1/10 [512/50000 (1%)]
+...
+Softmax Epoch: 10/10 [50000/50000 (100%)]
+
+Results for the TEST set:
+    F1-score:  0.9812
+    Accuracy:  0.9815
+    Error:     0.0185
+```
+
+Accuracy and F1-score are computed by `Evaluation.py` using scikit-learn's `accuracy_score` and `f1_score` (macro average). These metrics are logged to W&B as `test/accuracy`, `test/f1_score`, and `test/error`.
+
+## Hardware monitoring on Jetson
+
+<Tip>
+  If you are running on an NVIDIA Jetson device and `tegrastats` is available in `PATH`, hardware monitoring is enabled by default. Per-sample inference latency, energy consumption, and average power draw are automatically measured and logged to W&B alongside accuracy metrics.
+</Tip>
+
+On non-Jetson hardware, EdgeFF prints a one-line notice and continues without monitoring:
+
+```text
+Hardware monitoring requested but tegrastats not found.
+```
+
+No configuration change is needed — the fallback is automatic.
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Forward-Forward algorithm" icon="brain" href="/concepts/forward-forward-algorithm">
+    Learn how goodness objectives, positive/negative samples, and local layer training work under the hood.
+  </Card>
+  <Card title="Training overview" icon="sliders" href="/training/overview">
+    Explore all CLI arguments, W&B sweep configuration, and multi-dataset support.
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

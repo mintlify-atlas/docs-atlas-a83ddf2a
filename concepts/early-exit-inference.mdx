@@ -1,0 +1,162 @@
+---
+title: "Early-exit inference with confidence thresholds"
+description: "Learn how EdgeFF's light inference exits early when per-layer softmax confidence exceeds a threshold, reducing compute and energy for easy inputs on edge hardware."
+---
+
+Early-exit inference lets EdgeFF stop processing a sample as soon as any layer's softmax output is confident enough — without running the full network. Because each hidden layer has its own `SoftmaxLayer` attached, a prediction is available at every depth. Simple, well-separated inputs often produce a high-confidence softmax output after just one or two layers; only ambiguous inputs need the full forward pass. On edge hardware where each layer costs measurable energy, skipping unnecessary computation directly reduces per-sample latency and power draw.
+
+## Why early exit matters for edge deployment
+
+Running a four-layer network on a Jetson device costs roughly four times the compute of a single layer. If 70 % of a validation set can be correctly classified by the first layer, those samples need not traverse layers 2, 3, and 4. The energy saving is proportional to the fraction of samples that exit early multiplied by the layers skipped — a significant reduction on battery-powered or thermally-constrained hardware.
+
+## How confidence thresholds are computed
+
+Thresholds are derived from the validation set using `analysis_val_set` in `tools.py`. The function runs `light_predict_analysis` over the entire validation set (10,000 samples by default, in batches of 1,000), collecting the softmax output at every layer for every sample.
+
+```python
+# analysis_val_set() from tools.py
+def analysis_val_set(model, inputs, targets):
+    num_layers = len(model.layers)
+    num_val_samples = 10000
+    test_data_record_indices = range(0, num_val_samples)
+
+    batch_size = 1000
+    num_batches = int(num_val_samples / batch_size)
+    chunk_indices_validation = np.array_split(test_data_record_indices, num_batches)
+    y_predicted_on_layer = np.zeros((num_layers, num_val_samples))
+    cumulative_goodness_on_layer = np.zeros((num_layers, num_val_samples))
+    softmax_output_on_layer = np.zeros((num_layers, num_val_samples, 10))
+
+    for i in range(num_batches):
+        x_ = inputs[chunk_indices_validation[i]]
+
+        temp_y_predicted_on_layer, temp_cumulative_goodness_on_layer, temp_softmax_output_on_layer = \
+            model.light_predict_analysis(x=x_, num_layers=num_layers)
+
+        y_predicted_on_layer[:, chunk_indices_validation[i]] = temp_y_predicted_on_layer
+        cumulative_goodness_on_layer[:, chunk_indices_validation[i]] = \
+            temp_cumulative_goodness_on_layer
+        softmax_output_on_layer[:, chunk_indices_validation[i], :] = temp_softmax_output_on_layer
+
+    mean = []
+    std = []
+    for i in range(num_layers):
+        temp_mean, temp_std = calculate_goodness_distributions(
+            softmax_output_on_layer[i, :, :],
+            y_predicted_on_layer[i, :],
+            targets.detach().cpu().numpy(),
+            num_layers
+        )
+        mean.append(temp_mean)
+        std.append(temp_std)
+
+    return mean, std
+```
+
+For each layer `i`, `calculate_goodness_distributions` computes the mean and standard deviation of the correct-class softmax score across all correctly-predicted samples. The exit threshold for layer `i` is then:
+
+```
+threshold[i] = mean[i] - std[i]
+```
+
+This heuristic sets the threshold one standard deviation below the average confidence of correctly classified samples. Any sample whose maximum softmax output exceeds this value is considered confident enough to exit.
+
+## The early-exit decision rule
+
+`Net.check_confidence()` implements the threshold check:
+
+```python
+# Net.check_confidence() from Train.py
+def check_confidence(self, layer_num, confidence_mean_vec, confidence_std_vec, softmax_layer_output_l):
+    confidence_flag = False
+    threshold = confidence_mean_vec[layer_num] - confidence_std_vec[layer_num]
+    if torch.max(softmax_layer_output_l) > threshold:  # then we are confident
+        confidence_flag = True
+    return confidence_flag
+```
+
+`torch.max(softmax_layer_output_l)` returns the highest softmax probability across all 10 classes for the current sample. If that peak exceeds the per-layer threshold, inference stops and the current prediction is returned.
+
+## Light inference for a single sample
+
+`light_predict_one_sample` processes one sample through the layer stack and exits as soon as confidence is reached. It tracks how many layers were actually used:
+
+```python
+# Net.light_predict_one_sample() from Train.py
+def light_predict_one_sample(self, x, confidence_mean_vec, confidence_std_vec):
+    x = x.to(self.device)
+    h = overlay_on_x_neutral(x, self.is_color)
+
+    confidence_flag = False  # if confident: True
+    predicted_with_layers_up_to = 0
+    for i, (layer, softmax_layer) in enumerate(zip(self.layers, self.softmax_layers), start=0):
+        if not confidence_flag:
+            predicted_with_layers_up_to += 1
+            h = layer(h)
+
+            try:
+                softmax_layer_input
+                softmax_layer_input = torch.cat((softmax_layer_input, h), 1)
+            except NameError:
+                softmax_layer_input = h
+
+            softmax_layer_output_l, softmax_layer_output = softmax_layer(softmax_layer_input)
+
+            # check confidence
+            # not required for the last layer
+            confidence_flag = self.check_confidence(
+                layer_num=i,
+                confidence_mean_vec=confidence_mean_vec,
+                confidence_std_vec=confidence_std_vec,
+                softmax_layer_output_l=softmax_layer_output_l
+            )
+
+    return softmax_layer_output.argmax(1), predicted_with_layers_up_to
+```
+
+The function returns both the predicted class and the number of layers consumed, which can be averaged over a test set to measure the compute savings achieved.
+
+## Full inference vs light inference
+
+<Tabs>
+  <Tab title="Full inference (predict_one_pass)">
+    All layers run unconditionally. The final `SoftmaxLayer` (which receives activations from every layer) produces the prediction. This gives the highest accuracy but uses the most compute for every sample.
+
+    ```python
+    output = model.predict_one_pass(x, batch_size=1000)
+    ```
+  </Tab>
+  <Tab title="Light inference (light_predict_one_sample)">
+    Layers run one at a time. The loop exits as soon as the confidence threshold for the current layer is exceeded. Easier samples exit at layer 1 or 2; harder samples fall through to the final layer.
+
+    ```python
+    mean, std = analysis_val_set(model, val_inputs, val_targets)
+    pred, layers_used = model.light_predict_one_sample(x, mean, std)
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  `light_predict_one_sample` processes one sample at a time (batch size 1). For high-throughput batch inference on a GPU, run `predict_one_pass` on the full batch instead. Light inference is most beneficial when latency per sample matters more than total throughput — the typical case for interactive edge applications.
+</Note>
+
+## Trade-off: accuracy vs compute saved
+
+Early exit introduces a small accuracy penalty because predictions from intermediate layers are less accurate than those from the final layer. The magnitude of this trade-off depends on:
+
+- **Threshold tightness** — thresholds derived as `mean - std` are relatively conservative. A tighter threshold (e.g., `mean - 0.5 * std`) accepts fewer early exits and recovers accuracy closer to full inference.
+- **Dataset difficulty** — MNIST is easy; most samples exit at layer 1 with minimal accuracy loss. CIFAR10 is harder; more samples need deeper layers before confidence is reached.
+- **Network width** — wider layers produce more confident softmax outputs earlier, enabling more early exits.
+
+## When to use each mode
+
+| Situation | Recommended mode |
+|-----------|-----------------|
+| Evaluation or benchmarking | Full inference (`predict_one_pass`) |
+| Interactive edge application where latency matters | Light inference (`light_predict_one_sample`) |
+| Power-constrained deployment | Light inference with tight threshold |
+| High-accuracy requirement | Full inference or tight threshold |
+
+<Tip>
+  You can tune the early-exit aggressiveness by changing the multiplier on the standard deviation when computing the threshold. In `check_confidence`, the threshold is `mean[i] - std[i]`. To accept fewer early exits and recover accuracy, use `mean[i] - 0.5 * std[i]`; to aggressively exit early at the cost of accuracy, use `mean[i] + 0.5 * std[i]`.
+</Tip>

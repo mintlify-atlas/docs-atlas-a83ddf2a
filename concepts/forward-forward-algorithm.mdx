@@ -1,0 +1,174 @@
+---
+title: "The Forward-Forward algorithm explained"
+description: "Learn how EdgeFF trains neural networks using two forward passes instead of backpropagation, with positive and negative data to drive local layer learning."
+---
+
+The Forward-Forward (FF) algorithm, introduced by Geoffrey Hinton, replaces the single backward pass of backpropagation with two forward passes — one on data labelled correctly (positive) and one on data labelled incorrectly (negative). Each layer trains itself locally using a "goodness" objective, with no gradient flowing between layers. This local training property makes FF attractive for edge hardware where memory bandwidth is limited, because you never need to hold a full computation graph in memory across the entire network.
+
+## How it differs from backpropagation
+
+Standard training computes a scalar loss at the output, then uses the chain rule to propagate gradients backward through every layer. Every parameter in the network participates in a single coupled optimisation step. The Forward-Forward algorithm breaks this coupling entirely: each layer has its own loss, its own optimiser, and trains independently on the representations it receives.
+
+<CardGroup cols={2}>
+  <Card title="Backpropagation" icon="arrow-left">
+    One forward pass, one backward pass. Gradients flow through the full network. Requires storing all intermediate activations for the backward pass.
+  </Card>
+  <Card title="Forward-Forward" icon="arrow-right">
+    Two forward passes per batch. Each layer trains on its own goodness signal. No inter-layer gradient flow — lower peak memory.
+  </Card>
+</CardGroup>
+
+## The two forward passes
+
+Every training batch produces two versions of each input: a **positive sample** and a **negative sample**.
+
+- **Positive sample** — the correct class label is one-hot encoded and written into the first pixels of the input. The network is trained to produce high goodness (`mean(h²)`) for these inputs.
+- **Negative sample** — a randomly chosen incorrect label is embedded in the same pixel positions. The network is trained to produce low goodness, below a fixed threshold.
+
+No label information is present during inference. Instead, the label pixels are set to a neutral value (0.1) so the classifier can operate on the learned representations.
+
+<Tabs>
+  <Tab title="Positive sample (correct label)">
+    ```python
+    # Embed correct label y into first pixels of x
+    x_pos = overlay_y_on_x(x, y_true, max_value=10.0, is_color=False)
+    ```
+    The pixel at position `y_true` is set to `10.0`; all other label pixels are zeroed. The layer sees an input that is consistent with the true class and must learn to produce high activations.
+  </Tab>
+  <Tab title="Negative sample (wrong label)">
+    ```python
+    # Embed a randomly chosen wrong label into x
+    y_neg = torch.randint(0, 10, (batch_size,))  # wrong labels
+    x_neg = overlay_y_on_x(x, y_neg, max_value=10.0, is_color=False)
+    ```
+    A randomly wrong label is used. The layer must learn to produce low activations for inconsistent inputs.
+  </Tab>
+</Tabs>
+
+## Training pipeline
+
+EdgeFF separates training into two sequential phases, both orchestrated inside `build_model` in `Train.py`.
+
+<Steps>
+  <Step title="Phase 1: Representation layer training">
+    The `Net.train()` method passes each batch of positive and negative samples through the `Layer` stack. Each `Layer` computes its own goodness-based contrastive loss and updates its weights with Adam. No gradient crosses layer boundaries.
+
+    ```python
+    # From build_model() in Train.py — Phase 1 loop
+    for epoch in tqdm(range(num_epochs), desc="Train representation layers"):
+        train_data_record_indices = range(0, num_train_samples_repr)
+        train_data_record_indices_shuffled = shuffle(train_data_record_indices)
+
+        num_batches = int(num_train_samples_repr / representation_batch_size)
+        chunk_indices = np.array_split(train_data_record_indices_shuffled, num_batches)
+        for i in range(num_batches):
+            x_pos_, x_neg_ = x_pos[chunk_indices[i]], x_neg[chunk_indices[i]]
+            model.train(x_pos_, x_neg_)
+    ```
+  </Step>
+  <Step title="Phase 2: Softmax layer training">
+    After representation layers are frozen, a `SoftmaxLayer` is trained on top of each hidden layer's cumulative activations. Inputs use neutral label embedding (0.1 in the label pixels) so the classifier sees label-free representations.
+
+    ```python
+    # From build_model() in Train.py — Phase 2 loop
+    for epoch in tqdm(range(num_epochs), desc="Train softmax layers"):
+        train_data_record_indices = range(0, num_train_samples_softmax)
+        train_data_record_indices_shuffled = shuffle(train_data_record_indices)
+
+        num_batches = int(num_train_samples_softmax / softmax_batch_size)
+        chunk_indices = np.array_split(train_data_record_indices_shuffled, num_batches)
+        for i in range(num_batches):
+            x_neutral_, targets_ = x_neutral[chunk_indices[i]], targets[chunk_indices[i]]
+            model.train_softmax_layer(x_neutral_, targets_, softmax_batch_size, dims)
+    ```
+  </Step>
+</Steps>
+
+## Network forward pass
+
+At inference time, each sample receives a neutral label embedding before being passed through the layer stack. Activations accumulate across layers and are fed into the corresponding `SoftmaxLayer`.
+
+```
+Input (784 or 3072 pixels)
+    │
+    ▼  [Neutral label: first 10 pixels set to 0.1]
+┌───────────────────────────────────────────────────────────────┐
+│ Layer 1: normalize(x) → Linear(in, hidden) → ReLU → h₁       │
+├───────────────────────────────────────────────────────────────┤
+│ SoftmaxLayer 1: h₁ → Linear(hidden, 10) → softmax            │
+└───────────────────────────────────────────────────────────────┘
+    │ h₁
+    ▼
+┌───────────────────────────────────────────────────────────────┐
+│ Layer 2: normalize(h₁) → Linear(hidden, hidden) → ReLU → h₂  │
+├───────────────────────────────────────────────────────────────┤
+│ SoftmaxLayer 2: [h₁ ‖ h₂] → Linear(2×hidden, 10) → softmax   │
+└───────────────────────────────────────────────────────────────┘
+    │ h₂
+    ▼
+   ... (more layers)
+    │
+    ▼
+┌───────────────────────────────────────────────────────────────┐
+│ Final SoftmaxLayer: [h₁ ‖ h₂ ‖ … ‖ hₙ] → prediction         │
+└───────────────────────────────────────────────────────────────┘
+```
+
+Each `SoftmaxLayer` receives the concatenated activations of all preceding layers, so deeper classifiers benefit from richer representations without retraining earlier layers.
+
+## Core training code
+
+`Net.train()` delegates to each layer in sequence, passing the positive and negative hidden states forward:
+
+```python
+# Net.train() from Train.py
+def train(self, x_pos, x_neg):
+    x_pos = x_pos.to(self.device)
+    x_neg = x_neg.to(self.device)
+
+    h_pos, h_neg = x_pos, x_neg
+    for i, layer in enumerate(self.layers):
+        h_pos, h_neg = layer.train(h_pos, h_neg)
+```
+
+`Layer.train()` computes goodness for positive and negative samples, applies the contrastive loss, and returns the detached output activations so the next layer can use them without carrying gradients:
+
+```python
+# Layer.train() from Train.py
+def train(self, x_pos, x_neg):
+    for i in range(self.num_iterations):
+        g_pos = self.forward(x_pos).pow(2).mean(1)
+        g_neg = self.forward(x_neg).pow(2).mean(1)
+        # The following loss pushes pos (neg) samples to
+        # values larger (smaller) than the self.threshold.
+        loss = torch.log(1 + torch.exp(torch.cat([
+            -g_pos + self.threshold,
+            g_neg - self.threshold]))).mean()
+        self.opt.zero_grad()
+        # this backward just compute the derivative and hence
+        # is not considered backpropagation.
+        loss.backward()
+        self.opt.step()
+    return self.forward(x_pos).detach(), self.forward(x_neg).detach()
+```
+
+<Note>
+  The `loss.backward()` call inside `Layer.train()` only computes gradients with respect to the parameters of that single layer. Because `self.forward(x_pos).detach()` is returned, no gradient flows into the next layer's computation — this is the key property that makes FF training local.
+</Note>
+
+## Why this matters for edge AI
+
+<AccordionGroup>
+  <Accordion title="Lower peak memory">
+    Backpropagation must cache every intermediate activation for the backward pass. FF training processes one layer at a time and discards the graph immediately after the local `.backward()` call, keeping peak memory roughly proportional to a single layer's activations rather than the full network depth.
+  </Accordion>
+  <Accordion title="No vanishing or exploding gradients">
+    Because the gradient path never spans more than one layer, it cannot vanish or explode through deep stacks. Each layer's loss operates on its own activations directly.
+  </Accordion>
+  <Accordion title="Potential for streaming and parallelism">
+    Layers with independent objectives can in principle be trained on separate hardware units or trained sequentially with a fixed memory budget — a natural fit for microcontrollers and embedded accelerators where SRAM is measured in kilobytes.
+  </Accordion>
+  <Accordion title="Biologically plausible credit assignment">
+    Each layer receives a local teaching signal (is this a positive or negative sample?) rather than a globally propagated error, which aligns more closely with hypothesised learning mechanisms in biological neural circuits.
+  </Accordion>
+</AccordionGroup>

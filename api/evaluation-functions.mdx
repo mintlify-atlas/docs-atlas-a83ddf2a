@@ -1,0 +1,305 @@
+---
+title: "Model evaluation functions"
+description: "API reference for EdgeFF's evaluation functions measuring accuracy, F1 score, and inference energy on train, validation, and test sets."
+---
+
+EdgeFF provides a family of evaluation functions that share a common pattern: they split the dataset into fixed-size batches, run `Net.predict_one_pass` (or `Net.light_predict_one_sample` for early-exit), collect predictions, and then report macro F1 score, accuracy, and error rate. The advanced variant `eval_with_inference_measurement` additionally wraps each batch in hardware power measurements when a `TegratsMonitor` is supplied, returning a structured metrics dictionary suitable for logging to Weights & Biases.
+
+---
+
+## `eval_train_set`
+
+Evaluates the model on the full training set and prints F1, accuracy, and error to stdout. Results are printed in bold using ANSI escape codes. No value is returned.
+
+```python Evaluation.py
+def eval_train_set(model, inputs, targets):
+    num_train_samples = len(targets)
+    batch_size = 5000
+    num_batches = int(num_train_samples / batch_size)
+    chunk_indices = np.array_split(range(0, num_train_samples), num_batches)
+
+    y_predicted = np.zeros(num_train_samples)
+    for i in range(num_batches):
+        x_ = inputs[chunk_indices[i]]
+        y_predicted[chunk_indices[i]] = model.predict_one_pass(
+            x_, batch_size=batch_size
+        ).detach().cpu().numpy()
+
+    print_results(targets.detach().cpu().numpy(), y_predicted)
+```
+
+### Parameters
+
+<ParamField path="model" type="Net" required>
+  A trained `Net` instance. The model is used in evaluation mode via `predict_one_pass`; no gradients are computed.
+</ParamField>
+
+<ParamField path="inputs" type="torch.Tensor" required>
+  Full training input tensor of shape `(N, D)`. Must be on the same device as the model.
+</ParamField>
+
+<ParamField path="targets" type="torch.Tensor" required>
+  Integer ground-truth labels of shape `(N,)` in the range `[0, 9]`.
+</ParamField>
+
+<Note>
+  The batch size is fixed at 5000 and `N` is divided evenly. If `N` is not divisible by 5000, the final incomplete batch may be dropped. Use `eval_with_inference_measurement` for precise batch boundary handling.
+</Note>
+
+---
+
+## `eval_test_set`
+
+Evaluates the model on the test set and prints results to stdout. Behaviour is identical to `eval_train_set` except for the header label printed ("TEST").
+
+```python Evaluation.py
+def eval_test_set(model, inputs, targets):
+    num_test_samples = len(targets)
+    batch_size = 5000
+    num_batches = int(num_test_samples / batch_size)
+    chunk_indices_test = np.array_split(range(0, num_test_samples), num_batches)
+
+    y_predicted = np.zeros(num_test_samples)
+    for i in range(num_batches):
+        x_ = inputs[chunk_indices_test[i]]
+        y_predicted[chunk_indices_test[i]] = model.predict_one_pass(
+            x_, batch_size=batch_size
+        ).detach().cpu().numpy()
+
+    print_results(targets.detach().cpu().numpy(), y_predicted)
+```
+
+### Parameters
+
+<ParamField path="model" type="Net" required>
+  A trained `Net` instance.
+</ParamField>
+
+<ParamField path="inputs" type="torch.Tensor" required>
+  Test set input tensor of shape `(N, D)`.
+</ParamField>
+
+<ParamField path="targets" type="torch.Tensor" required>
+  Integer ground-truth labels of shape `(N,)`.
+</ParamField>
+
+---
+
+## `eval_val_set`
+
+Evaluates the model on the validation set and prints results to stdout. Behaviour and signature are identical to `eval_test_set` except the header reads "VALIDATION".
+
+### Parameters
+
+<ParamField path="model" type="Net" required>
+  A trained `Net` instance.
+</ParamField>
+
+<ParamField path="inputs" type="torch.Tensor" required>
+  Validation set input tensor of shape `(N, D)`.
+</ParamField>
+
+<ParamField path="targets" type="torch.Tensor" required>
+  Integer ground-truth labels of shape `(N,)`.
+</ParamField>
+
+---
+
+## `eval_val_set_light`
+
+Runs early-exit inference on the validation set using per-layer confidence thresholds computed by `analysis_val_set`. Each sample is processed one at a time (batch size 1) and exits as soon as `Net.check_confidence` returns `True`. In addition to F1, accuracy, and error, this function prints the mean number of layers used and the percentage of samples exiting at each layer.
+
+```python Evaluation.py
+def eval_val_set_light(model, inputs, targets,
+                       confidence_mean_vec, confidence_std_vec):
+    num_test_samples = len(targets)
+    y_predicted = np.zeros(num_test_samples)
+    predicted_with_layers_up_to = np.zeros(num_test_samples)
+
+    for i in tqdm(range(num_test_samples)):
+        x_ = inputs[[i]]
+        pred, layers_used = model.light_predict_one_sample(
+            x_, confidence_mean_vec, confidence_std_vec
+        )
+        y_predicted[i] = pred.cpu().numpy()
+        predicted_with_layers_up_to[i] = layers_used.cpu().numpy()
+
+    print_results(targets.detach().cpu().numpy(), y_predicted)
+    print("mean number of layers used:", np.mean(predicted_with_layers_up_to))
+    values, counts = np.unique(predicted_with_layers_up_to, return_counts=True)
+    print("percentage for layers_up_to", values, ":", counts / num_test_samples)
+```
+
+### Parameters
+
+<ParamField path="model" type="Net" required>
+  A trained `Net` instance with the same number of layers used during `analysis_val_set`.
+</ParamField>
+
+<ParamField path="inputs" type="torch.Tensor" required>
+  Validation set input tensor of shape `(N, D)`.
+</ParamField>
+
+<ParamField path="targets" type="torch.Tensor" required>
+  Integer ground-truth labels of shape `(N,)`.
+</ParamField>
+
+<ParamField path="confidence_mean_vec" type="list[float]" required>
+  Per-layer mean confidence values returned by `analysis_val_set`. Length must equal the number of layers in `model`.
+</ParamField>
+
+<ParamField path="confidence_std_vec" type="list[float]" required>
+  Per-layer standard deviation values returned by `analysis_val_set`. The confidence threshold for layer `i` is `mean[i] - std[i]`.
+</ParamField>
+
+<Tip>
+  Always compute `confidence_mean_vec` and `confidence_std_vec` from the **validation** set, not the test set. Calibrating thresholds on the test set would leak information and inflate early-exit rates.
+</Tip>
+
+<Warning>
+  This function processes one sample at a time (batch size 1) and shows a `tqdm` progress bar. On large validation sets this can be significantly slower than the standard batch-based evaluation functions. Use it for calibration and analysis, not production benchmarking.
+</Warning>
+
+---
+
+## `eval_with_inference_measurement`
+
+The most complete evaluation function. It supports configurable batch sizes, optional hardware power measurement via `TegratsMonitor`, and returns a structured dictionary of metrics keyed by `set_name`. When `hw_monitor` is provided, energy and latency are measured per batch and averaged across all batches.
+
+```python Evaluation.py
+def eval_with_inference_measurement(
+    model, inputs, targets,
+    hw_monitor=None, set_name='test', batch_size=None
+):
+    num_samples = inputs.shape[0]
+    if batch_size is None:
+        batch_size = min(5000, num_samples)
+    num_batches = int(np.ceil(num_samples / batch_size))
+
+    y_predicted = np.zeros(num_samples)
+    all_inference_metrics = []
+
+    for i in range(num_batches):
+        x_batch = inputs[i * batch_size : (i + 1) * batch_size]
+        actual_batch_size = x_batch.shape[0]
+
+        if hw_monitor:
+            hw_monitor.start_inference_measurement()
+
+        predictions = model.predict_one_pass(x_batch, batch_size=actual_batch_size)
+
+        if hw_monitor:
+            batch_metrics = hw_monitor.stop_inference_measurement(actual_batch_size)
+            if batch_metrics:
+                batch_metrics['memory_mb'] = (
+                    torch.cuda.memory_allocated() / 1e6
+                    if torch.cuda.is_available() else 0
+                )
+                all_inference_metrics.append(batch_metrics)
+
+        y_predicted[i * batch_size : (i + 1) * batch_size] = (
+            predictions.detach().cpu().numpy()
+        )
+    ...
+```
+
+### Parameters
+
+<ParamField path="model" type="Net" required>
+  A trained `Net` instance.
+</ParamField>
+
+<ParamField path="inputs" type="torch.Tensor" required>
+  Input tensor of shape `(N, D)`.
+</ParamField>
+
+<ParamField path="targets" type="torch.Tensor" required>
+  Integer ground-truth labels of shape `(N,)`.
+</ParamField>
+
+<ParamField path="hw_monitor" type="TegratsMonitor" default="None">
+  An active `TegratsMonitor` instance (already started via `monitor.start()`). When supplied, `start_inference_measurement` and `stop_inference_measurement` are called around each batch, and hardware energy metrics are included in the return value. Pass `None` to skip hardware monitoring.
+</ParamField>
+
+<ParamField path="set_name" type="str" default="test">
+  A string label that is used as the prefix for all keys in the returned dictionary (e.g., `"test"`, `"val"`, `"train"`). This makes it easy to log results from multiple sets to the same wandb run without key collisions.
+</ParamField>
+
+<ParamField path="batch_size" type="int" default="None">
+  Number of samples per inference batch. Defaults to `min(5000, N)`. The last batch may be smaller than `batch_size` and is handled correctly via `np.ceil`.
+</ParamField>
+
+### Return value
+
+<ResponseField name="results" type="dict">
+  A flat dictionary whose keys are prefixed with `set_name`. The base accuracy metrics are always present. Hardware metrics are only present when `hw_monitor` is supplied and at least one power sample was recorded.
+
+  <Expandable title="Base accuracy metrics (always present)">
+    <ResponseField name="{set_name}/accuracy" type="float">
+      Fraction of correctly classified samples, computed with `sklearn.metrics.accuracy_score`.
+    </ResponseField>
+    <ResponseField name="{set_name}/f1_score" type="float">
+      Macro-averaged F1 score across all 10 classes.
+    </ResponseField>
+    <ResponseField name="{set_name}/error" type="float">
+      `1 - accuracy`. Computed independently via `torch.eq` to cross-check sklearn output.
+    </ResponseField>
+  </Expandable>
+
+  <Expandable title="Hardware metrics (present when hw_monitor is supplied)">
+    <ResponseField name="{set_name}/inference_latency_per_sample_ms" type="float">
+      Mean per-sample latency in milliseconds, averaged across all batches.
+    </ResponseField>
+    <ResponseField name="{set_name}/inference_energy_per_sample_mj" type="float">
+      Mean per-sample energy in millijoules, averaged across all batches.
+    </ResponseField>
+    <ResponseField name="{set_name}/inference_avg_power_mw" type="float">
+      Mean power draw in milliwatts during inference, averaged across all batches.
+    </ResponseField>
+    <ResponseField name="{set_name}/inference_memory_mb" type="float">
+      Mean GPU memory allocated in megabytes, averaged across all batches. Returns `0` on CPU-only devices.
+    </ResponseField>
+    <ResponseField name="{set_name}/inference_total_latency_ms" type="float">
+      Sum of batch latencies in milliseconds across all batches.
+    </ResponseField>
+    <ResponseField name="{set_name}/inference_total_energy_mj" type="float">
+      Sum of batch energy in millijoules across all batches.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+### Usage example
+
+```python
+from tegrats_monitor import TegratsMonitor, INA3221PowerMonitor
+from Evaluation import eval_with_inference_measurement
+
+power_monitor = INA3221PowerMonitor()
+hw_monitor = TegratsMonitor(power_monitor=power_monitor, interval_ms=500)
+hw_monitor.start()
+
+results = eval_with_inference_measurement(
+    model=model,
+    inputs=test_inputs,
+    targets=test_targets,
+    hw_monitor=hw_monitor,
+    set_name='test',
+    batch_size=1000,
+)
+
+hw_monitor.stop()
+
+# results = {
+#   'test/accuracy': 0.9312,
+#   'test/f1_score': 0.9301,
+#   'test/error': 0.0688,
+#   'test/inference_latency_per_sample_ms': 0.043,
+#   'test/inference_energy_per_sample_mj': 0.217,
+#   ...
+# }
+wandb.log(results)
+```
+
+<Note>
+  `eval_with_inference_measurement` uses `np.ceil` to compute the number of batches, so all samples are evaluated even when `N` is not divisible by `batch_size`. This differs from the simpler functions (`eval_train_set`, `eval_test_set`, `eval_val_set`) which use integer division and may drop a partial last batch.
+</Note>

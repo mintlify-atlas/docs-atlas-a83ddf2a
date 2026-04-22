@@ -1,0 +1,191 @@
+---
+title: "INA3221PowerMonitor — hardware power sensor"
+description: "API reference for INA3221PowerMonitor, which reads voltage, current, and power from INA3221 sysfs nodes on NVIDIA Jetson Orin devices."
+---
+
+`INA3221PowerMonitor` reads power data directly from the Linux sysfs interface exposed by the INA3221 three-channel power monitor IC on NVIDIA Jetson Orin hardware. The IC is accessed via the `hwmon` subsystem under `/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*`. Each of the three channels corresponds to a distinct power rail on the board, making it possible to separate total board power from compute-specific (CPU + GPU + CV) and SoC power consumption.
+
+<Warning>
+  This class only works on NVIDIA Jetson Orin devices with the INA3221 driver loaded. On any other system the constructor will print a warning and `hwmon_path` will be `None`. All methods return `{}` or `None` gracefully in that case — no exception is raised — so the same code can run on non-Jetson hardware for development purposes.
+</Warning>
+
+---
+
+## Channel reference
+
+| Channel | Rail name | Description |
+|---------|-----------|-------------|
+| 1 | `VDD_IN` | Total module power — the sum of all rails |
+| 2 | `VDD_CPU_GPU_CV` | Power consumed by CPU cores, GPU, and computer vision accelerators (DLA, PVA) |
+| 3 | `VDD_SOC` | Power consumed by the SoC core: memory subsystem and hardware engines (nvdec, nvenc, vi, vic, isp, etc.) |
+
+---
+
+## Constructor
+
+### `__init__`
+
+Searches for the INA3221 hwmon path at `/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*` using `glob.glob`. If a match is found, it is stored in `self.hwmon_path` and used for all subsequent reads.
+
+```python tegrats_monitor.py
+class INA3221PowerMonitor:
+    def __init__(self):
+        self.hwmon_path = None
+        self.channels = {
+            1: "VDD_IN",
+            2: "VDD_CPU_GPU_CV",
+            3: "VDD_SOC"
+        }
+
+        pattern = "/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*"
+        matches = glob.glob(pattern)
+
+        if matches:
+            self.hwmon_path = matches[0]
+            print(f"Found INA3221 power monitor at: {self.hwmon_path}")
+        else:
+            print("INA3221 power monitor not found (not a Jetson Orin device)")
+```
+
+Takes no parameters. The hwmon index (e.g., `hwmon0`, `hwmon1`) is determined automatically by the glob so that minor kernel-version differences do not require code changes.
+
+---
+
+## Methods
+
+### `read_channel`
+
+Reads voltage and current from the sysfs files for a single INA3221 channel and computes power as `(voltage_mv × current_ma) / 1000`.
+
+```python tegrats_monitor.py
+def read_channel(self, channel_num):
+    if not self.hwmon_path:
+        return None
+
+    voltage_path = f"{self.hwmon_path}/in{channel_num}_input"
+    with open(voltage_path, 'r') as f:
+        voltage_mv = float(f.read().strip())
+
+    current_path = f"{self.hwmon_path}/curr{channel_num}_input"
+    with open(current_path, 'r') as f:
+        current_ma = float(f.read().strip())
+
+    power_mw = (voltage_mv * current_ma) / 1000.0
+
+    return {
+        'voltage_mv': voltage_mv,
+        'current_ma': current_ma,
+        'power_mw': power_mw
+    }
+```
+
+<ParamField path="channel_num" type="int" required>
+  The channel number to read: `1` (VDD_IN), `2` (VDD_CPU_GPU_CV), or `3` (VDD_SOC). Values outside this range will produce `FileNotFoundError`, which is caught and causes the method to return `None`.
+</ParamField>
+
+#### Return value
+
+Returns `None` if `hwmon_path` was not discovered at construction time, or if any file I/O error occurs.
+
+<ResponseField name="result" type="dict or None">
+  <Expandable title="dict keys">
+    <ResponseField name="voltage_mv" type="float">
+      Rail voltage in millivolts, read from `in{channel_num}_input`.
+    </ResponseField>
+    <ResponseField name="current_ma" type="float">
+      Current draw in milliamperes, read from `curr{channel_num}_input`.
+    </ResponseField>
+    <ResponseField name="power_mw" type="float">
+      Computed power in milliwatts: `(voltage_mv × current_ma) / 1000`.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+---
+
+### `get_power_metrics`
+
+Iterates over all three channels and returns a flat dictionary with power, voltage, and current for each rail. This is the method called by `TegratsMonitor`'s background loop on every polling tick.
+
+```python tegrats_monitor.py
+def get_power_metrics(self):
+    if not self.hwmon_path:
+        return {}
+
+    metrics = {}
+    for channel_num, channel_name in self.channels.items():
+        data = self.read_channel(channel_num)
+        if data:
+            metrics[f"{channel_name}_power_mw"]   = data['power_mw']
+            metrics[f"{channel_name}_voltage_mv"]  = data['voltage_mv']
+            metrics[f"{channel_name}_current_ma"]  = data['current_ma']
+
+    return metrics
+```
+
+#### Return value
+
+<ResponseField name="metrics" type="dict">
+  A flat dictionary with up to 9 keys. Returns an empty dict `{}` on non-Jetson hardware or if `hwmon_path` was not found.
+
+  <Expandable title="dict keys">
+    <ResponseField name="VDD_IN_power_mw" type="float">
+      Total module power in milliwatts.
+    </ResponseField>
+    <ResponseField name="VDD_IN_voltage_mv" type="float">
+      VDD_IN rail voltage in millivolts.
+    </ResponseField>
+    <ResponseField name="VDD_IN_current_ma" type="float">
+      VDD_IN current draw in milliamperes.
+    </ResponseField>
+    <ResponseField name="VDD_CPU_GPU_CV_power_mw" type="float">
+      CPU + GPU + CV accelerator power in milliwatts.
+    </ResponseField>
+    <ResponseField name="VDD_CPU_GPU_CV_voltage_mv" type="float">
+      VDD_CPU_GPU_CV rail voltage in millivolts.
+    </ResponseField>
+    <ResponseField name="VDD_CPU_GPU_CV_current_ma" type="float">
+      VDD_CPU_GPU_CV current draw in milliamperes.
+    </ResponseField>
+    <ResponseField name="VDD_SOC_power_mw" type="float">
+      SoC subsystem power in milliwatts.
+    </ResponseField>
+    <ResponseField name="VDD_SOC_voltage_mv" type="float">
+      VDD_SOC rail voltage in millivolts.
+    </ResponseField>
+    <ResponseField name="VDD_SOC_current_ma" type="float">
+      VDD_SOC current draw in milliamperes.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+### Usage example
+
+```python
+from tegrats_monitor import INA3221PowerMonitor, TegratsMonitor
+
+# Standalone usage — read power once
+power_monitor = INA3221PowerMonitor()
+metrics = power_monitor.get_power_metrics()
+# Example output on Jetson Orin:
+# {
+#   'VDD_IN_power_mw': 4820.5,
+#   'VDD_IN_voltage_mv': 4993.0,
+#   'VDD_IN_current_ma': 965.2,
+#   'VDD_CPU_GPU_CV_power_mw': 2150.0,
+#   'VDD_SOC_power_mw': 880.0,
+#   ...
+# }
+
+# Integrated usage — pass to TegratsMonitor for continuous logging
+monitor = TegratsMonitor(
+    power_monitor=power_monitor,
+    interval_ms=500,
+)
+monitor.start()
+# Background thread now combines tegrastats + INA3221 readings
+```
+
+<Tip>
+  `VDD_IN_power_mw` is the most useful single number for comparing total energy consumption between runs: it captures the entire module load including memory, CPU, GPU, and SoC. Use `VDD_CPU_GPU_CV_power_mw` when you want to isolate the compute-only portion of the power budget.
+</Tip>

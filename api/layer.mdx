@@ -1,0 +1,192 @@
+---
+title: "Layer — Forward-Forward linear layer"
+description: "API reference for EdgeFF's Layer class, a single FF layer extending nn.Linear with L2 normalization, ReLU activation, and threshold-based goodness training."
+---
+
+`Layer` is the fundamental building block of the Forward-Forward network. It extends PyTorch's `nn.Linear` with an L2 direction normalization step before the linear transform and trains using a local goodness objective — no gradient flows between layers. Each `Layer` instance maintains its own Adam optimizer, enabling fully decoupled, layer-wise learning.
+
+```python
+from Train import Layer
+
+layer = Layer(in_features=784, out_features=500)
+```
+
+---
+
+## `__init__`
+
+```python
+Layer(in_features, out_features, bias=True, device=None, dtype=None)
+```
+
+Initializes the layer weights via the `nn.Linear` constructor and sets FF-specific training attributes.
+
+<ParamField path="in_features" type="int" required>
+  Number of input features. For the first hidden layer this equals the flattened
+  image size (784 for grayscale, 3072 for RGB). For subsequent layers it equals
+  the output width of the preceding `Layer`.
+</ParamField>
+
+<ParamField path="out_features" type="int" required>
+  Number of output features (hidden width of this layer).
+</ParamField>
+
+<ParamField path="bias" type="bool" default="True">
+  Whether to add a learnable bias term. Passed directly to `nn.Linear`.
+</ParamField>
+
+<ParamField path="device" type="torch.device | None" default="None">
+  Target device for weight tensors. Passed directly to `nn.Linear`.
+</ParamField>
+
+<ParamField path="dtype" type="torch.dtype | None" default="None">
+  Data type for weight tensors. Passed directly to `nn.Linear`.
+</ParamField>
+
+**Fixed training hyperparameters**
+
+| Attribute         | Value              | Description                                          |
+| ----------------- | ------------------ | ---------------------------------------------------- |
+| `threshold`       | `2.0`              | Goodness boundary separating positive from negative. |
+| `opt`             | `Adam(lr=0.03)`    | Per-layer optimizer; covers weights and bias only.   |
+| `num_iterations`  | `1`                | Training steps per call to `train`.                  |
+| `relu`            | `nn.ReLU()`        | Non-linearity applied after the linear transform.    |
+
+<Note>
+  `threshold` and `lr` are fixed in the current implementation. To experiment
+  with different values, subclass `Layer` and override these attributes after
+  calling `super().__init__`.
+</Note>
+
+---
+
+## `forward`
+
+```python
+Layer.forward(x) -> torch.Tensor
+```
+
+Computes the layer's output by normalizing the input to unit direction (L2 norm), applying the linear transform, and passing through ReLU.
+
+**Normalization formula**
+
+```
+x_direction = x / (‖x‖₂ + 1e-4)
+```
+
+The `1e-4` term prevents division by zero for near-zero inputs.
+
+**Full computation**
+
+```python
+def forward(self, x):
+    x_direction = x / (x.norm(2, 1, keepdim=True) + 1e-4)
+    return self.relu(torch.mm(x_direction, self.weight.T) + self.bias.unsqueeze(0))
+```
+
+<ParamField path="x" type="torch.Tensor" required>
+  Input activations. Shape `(N, in_features)`.
+</ParamField>
+
+<ResponseField name="h" type="torch.Tensor">
+  ReLU-activated output. Shape `(N, out_features)`. All values are non-negative.
+</ResponseField>
+
+<Tip>
+  Because all outputs are non-negative after ReLU, the goodness `mean(h²)` is
+  equivalent to the mean squared activation magnitude. Larger goodness indicates
+  stronger feature responses.
+</Tip>
+
+---
+
+## `train`
+
+```python
+Layer.train(x_pos, x_neg) -> (torch.Tensor, torch.Tensor)
+```
+
+Runs one Forward-Forward training step. The layer's goodness for positive samples is pushed above `threshold` while goodness for negative samples is pushed below it, using a softplus-style loss. Gradients are computed and applied locally; no gradient is returned to the caller.
+
+**Goodness function**
+
+```
+g(x) = mean(forward(x)²)   # per sample, shape (N,)
+```
+
+**Loss function**
+
+```
+loss = mean(log(1 + exp(cat([-g_pos + θ, g_neg - θ]))))
+```
+
+where `θ = self.threshold = 2.0`. This is a softplus loss that:
+- Penalizes positive samples whose goodness falls below `θ`
+- Penalizes negative samples whose goodness rises above `θ`
+
+**Full implementation**
+
+```python
+def train(self, x_pos, x_neg):
+    for i in range(self.num_iterations):
+        g_pos = self.forward(x_pos).pow(2).mean(1)
+        g_neg = self.forward(x_neg).pow(2).mean(1)
+        # Pushes pos above threshold, neg below threshold
+        loss = torch.log(1 + torch.exp(torch.cat([
+            -g_pos + self.threshold,
+            g_neg - self.threshold,
+        ]))).mean()
+        self.opt.zero_grad()
+        loss.backward()
+        self.opt.step()
+    return self.forward(x_pos).detach(), self.forward(x_neg).detach()
+```
+
+<ParamField path="x_pos" type="torch.Tensor" required>
+  Positive samples — images with the correct label embedded in the first 10
+  pixels. Shape `(N, in_features)`.
+</ParamField>
+
+<ParamField path="x_neg" type="torch.Tensor" required>
+  Negative samples — images with a randomly chosen wrong label embedded.
+  Shape `(N, in_features)`.
+</ParamField>
+
+<ResponseField name="h_pos_detached" type="torch.Tensor">
+  Output activations for positive samples after the training step, detached
+  from the computation graph. Shape `(N, out_features)`. Passed as input to
+  the next layer's `train` call.
+</ResponseField>
+
+<ResponseField name="h_neg_detached" type="torch.Tensor">
+  Output activations for negative samples, detached. Shape `(N, out_features)`.
+</ResponseField>
+
+**Example**
+
+```python
+from Train import Layer, overlay_y_on_x
+import torch
+
+layer = Layer(784, 500)
+
+x_pos = overlay_y_on_x(x_batch, y_true, max_value=10.0)
+x_neg = overlay_y_on_x(x_batch, y_wrong, max_value=10.0)
+
+h_pos, h_neg = layer.train(x_pos, x_neg)
+# h_pos and h_neg are ready to feed into the next Layer
+```
+
+<Warning>
+  `train` calls `forward` twice per iteration (once for `g_pos`, once for
+  `g_neg`) and then calls `forward` again for the returned detached outputs —
+  three forward passes total per training step. This is intentional: the third
+  pass computes activations with the updated weights.
+</Warning>
+
+<Note>
+  Despite being named `train`, this method does not conflict with PyTorch's
+  `nn.Module.train(mode)` in practice because `Layer` extends `nn.Linear`
+  (not `nn.Module` directly) and the method signature differs. However, be
+  aware of the naming overlap when calling `model.train()` on a `Net` instance.
+</Note>

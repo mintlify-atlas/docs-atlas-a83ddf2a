@@ -1,0 +1,194 @@
+---
+title: "Early-exit evaluation with light inference"
+description: "Evaluate EdgeFF models using confidence-based early exit, measuring per-layer accuracy and average layer depth used across the test set."
+---
+
+EdgeFF's Forward-Forward network can exit inference at any hidden layer once it is sufficiently confident in a prediction. This "light inference" mode reduces average compute by skipping deeper layers for easy samples. The mechanism is calibrated on the validation set using `analysis_val_set`, which computes per-layer confidence statistics, and then applied sample-by-sample using `eval_val_set_light`.
+
+## How the confidence threshold works
+
+Each hidden layer produces a softmax output over the 10 classes. The early-exit threshold for layer `i` is:
+
+```
+threshold[i] = mean[i] - std[i]
+```
+
+If `max(softmax_output[i]) > threshold[i]`, the model stops at layer `i` and returns that prediction. Otherwise, it continues to the next layer. This ensures the model only exits early when it is at least as confident as the average correct prediction minus one standard deviation.
+
+---
+
+## Step 1 — Calibrate thresholds with `analysis_val_set`
+
+`analysis_val_set` (in `tools.py`) runs a forward pass over 10,000 validation samples in batches of 1,000, collecting the softmax output at every layer. It then calls `calculate_goodness_distributions` to compute per-class mean and standard deviation of the correct-label softmax value at each layer.
+
+```python
+from tools import analysis_val_set
+
+mean, std = analysis_val_set(model, val_inputs, val_targets)
+# mean and std are both lists of length num_layers
+```
+
+<Steps>
+  <Step title="Layer-wise forward pass">
+    The function calls `model.light_predict_analysis(x=batch, num_layers=num_layers)` for each batch, which returns:
+    - `y_predicted_on_layer` — predicted class at each layer, shape `(num_layers, batch_size)`
+    - `cumulative_goodness_on_layer` — accumulated goodness score, shape `(num_layers, batch_size)`
+    - `softmax_output_on_layer` — full softmax distribution, shape `(num_layers, batch_size, 10)`
+  </Step>
+  <Step title="Goodness distribution per layer">
+    For each layer, `calculate_goodness_distributions` iterates over all 10 classes and computes the mean and std of `softmax_output[correct_class]` only for samples that were correctly predicted. The result is averaged across classes.
+
+    ```python
+    # From tools.py
+    for col_index in range(10):
+        indices_correct = np.where(
+            (targets == col_index) & (targets == y_predicted_on_layer)
+        )
+        mean_all += np.mean(matrix[indices_correct, col_index][0])
+        std_all  += np.std(matrix[indices_correct, col_index][0])
+    mean_all /= 10
+    std_all  /= 10
+    ```
+  </Step>
+  <Step title="Return thresholds">
+    The returned `mean` and `std` lists have one entry per hidden layer. Pass them directly to `eval_val_set_light`.
+  </Step>
+</Steps>
+
+<Note>
+  `analysis_val_set` is hardcoded to 10,000 samples. If your validation set is smaller, index `val_inputs` and `val_targets` accordingly before calling.
+</Note>
+
+---
+
+## Step 2 — Evaluate with `eval_val_set_light`
+
+`eval_val_set_light` (in `Evaluation.py`) processes each sample individually (batch size = 1) and calls `model.light_predict_one_sample` with the calibrated thresholds.
+
+```python
+from Evaluation import eval_val_set_light
+
+eval_val_set_light(
+    model,
+    inputs=test_inputs,
+    targets=test_targets,
+    confidence_mean_vec=mean,
+    confidence_std_vec=std,
+)
+```
+
+Internally, the function iterates over every sample with a `tqdm` progress bar, records the prediction and the layer at which the model exited, then prints a full report:
+
+```
+Results for the VALIDATION set based on light inference:
+    F1-score:  0.9791
+    Accuracy:  0.9795
+    Error: 0.020500004291534424
+mean number of layers used:  1.843
+percentage for layers_up_to  [1. 2. 3.] :  [0.4821 0.3214 0.1965]
+```
+
+The last line shows what fraction of the test set exited at each layer depth, so you can see the compute savings at a glance.
+
+---
+
+## `light_predict_one_sample` internals
+
+The model method `light_predict_one_sample` takes a single sample and the threshold vectors and walks the layers in order:
+
+```python
+# Conceptual equivalent of what light_predict_one_sample does per layer i:
+softmax_out = softmax_layer[i](cumulative_goodness)
+confidence   = softmax_out.max()
+if confidence > mean[i] - std[i]:
+    return predicted_class, layer_index + 1   # 1-indexed depth
+# else: continue to next layer
+```
+
+`eval_val_set_light` captures both outputs:
+
+```python
+pred, layers_used = model.light_predict_one_sample(x_, confidence_mean_vec, confidence_std_vec)
+y_predicted[i]              = pred.cpu().numpy()
+predicted_with_layers_up_to[i] = layers_used.cpu().numpy()
+```
+
+After the loop, `np.unique(predicted_with_layers_up_to, return_counts=True)` produces the per-layer breakdown shown in the printed output.
+
+---
+
+## Putting it together
+
+The full light inference workflow as it appears in `Main.py`:
+
+```python
+import tools
+from Evaluation import eval_val_set_light
+
+# 1. Calibrate on validation set
+mean, std = tools.analysis_val_set(model, val_inputs_full, val_targets_full)
+
+# 2. Run early-exit evaluation on test set
+eval_val_set_light(
+    model,
+    inputs=test_inputs_full,
+    targets=test_targets_full,
+    confidence_mean_vec=mean,
+    confidence_std_vec=std,
+)
+```
+
+<Note>
+  `Main.py` currently runs `eval_val_set_light` on the **test** set (not the validation set) to report final numbers. The comment in the source marks this as temporary. For unbiased results, calibrate on the validation set and evaluate on a held-out test set.
+</Note>
+
+---
+
+## Light vs full inference
+
+<CardGroup cols={2}>
+  <Card title="Full inference (eval_val_set / eval_test_set)" icon="layers">
+    Runs all layers every time. Batch size of 5,000. Faster wall-clock time for large datasets. Does not track per-layer depth. Use this for reporting final accuracy numbers.
+  </Card>
+  <Card title="Light inference (eval_val_set_light)" icon="bolt">
+    Processes one sample at a time. Stops at the first confident layer. Prints average layers used and per-layer exit distribution. Use this to understand the compute trade-off at inference time.
+  </Card>
+</CardGroup>
+
+<Tip>
+  Light inference is significantly slower per-sample than batched full inference because `batch_size=1` prevents GPU parallelism. It is intended for analysis, not production throughput measurement.
+</Tip>
+
+---
+
+## Reference
+
+<Accordion title="analysis_val_set signature">
+  ```python
+  def analysis_val_set(model, inputs, targets) -> tuple[list, list]:
+      """
+      Returns (mean, std) — one float per layer.
+      Requires model to implement light_predict_analysis(x, num_layers).
+      """
+  ```
+</Accordion>
+
+<Accordion title="eval_val_set_light signature">
+  ```python
+  def eval_val_set_light(
+      model,
+      inputs,
+      targets,
+      confidence_mean_vec: list,
+      confidence_std_vec: list,
+  ) -> None:
+      """
+      Prints accuracy, F1, error, mean layers used, and per-layer exit percentages.
+      Uses tqdm for progress tracking. No return value.
+      """
+  ```
+</Accordion>
+
+<Accordion title="calculate_goodness_distributions">
+  A helper called internally by `analysis_val_set`. It accepts the full `softmax_output_on_layer` matrix for one layer, the predicted labels at that layer, and the ground-truth targets. It prints and returns `(mean_all, std_all)` for the correct-label activations, and separately computes stats for incorrect-label activations (printed but not returned).
+</Accordion>

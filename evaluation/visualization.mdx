@@ -1,0 +1,215 @@
+---
+title: "Visualize training results and energy trade-offs"
+description: "Generate throughput, energy heatmaps, and violin plots from W&B sweep data using EdgeFF's analysis.py and eval_variance.py. Covers configuration, output files, and usage."
+---
+
+EdgeFF ships two analysis scripts that pull experiment data from Weights & Biases and generate publication-ready plots. `analysis.py` produces latency and energy heatmaps from a completed `eval` run, while `eval_variance.py` runs a deeper variance study — comparing GPU vs CPU latency distributions, measuring energy across Jetson power rails, and saving a statistics CSV alongside the plots.
+
+---
+
+## analysis.py — heatmaps from eval runs
+
+`analysis.py` queries the latest run with `job_type='eval'` in your W&B project, reads logged `width` and `batch_size` columns from its history, and generates six plots.
+
+### Configuration
+
+Create or edit `analysis_config.yaml` in the same directory:
+
+```yaml
+# analysis_config.yaml
+project: edgeff-network-width   # W&B project name
+sweep_id: 9xqabsi3              # Sweep ID (used for filtering if needed)
+```
+
+### Running
+
+```bash
+python analysis.py --config analysis_config.yaml
+```
+
+The script loads your `WANDB_API_KEY` from a `.env` file at the project root, then calls `wandb.Api().runs(project_name, filters={'jobType': 'eval'}, order='-created_at')` to find the most recent eval run.
+
+### Generated plots
+
+<CardGroup cols={2}>
+  <Card title="latency_vs_width.png" icon="chart-line">
+    Line plot of latency per sample (ms) vs network width, one line per batch size. Useful for seeing where latency scales with model capacity.
+  </Card>
+  <Card title="energy_vs_width.png" icon="bolt">
+    Line plot of energy per sample (mJ) vs network width, one line per batch size.
+  </Card>
+  <Card title="latency_heatmap.png" icon="table-cells">
+    2-D heatmap with network width on the Y axis and batch size on the X axis. Color encodes mean latency per sample. Uses the `viridis` colormap.
+  </Card>
+  <Card title="energy_heatmap.png" icon="table-cells">
+    Same axes as the latency heatmap; color encodes mean energy per sample. Uses `plasma`.
+  </Card>
+  <Card title="power_heatmap.png" icon="table-cells">
+    Average power (mW) heatmap using the `hot` colormap. Only generated when `avg_power_mw` data is present.
+  </Card>
+  <Card title="memory_heatmap.png" icon="table-cells">
+    PyTorch GPU memory (MB) heatmap using `coolwarm`. Only generated when `memory_mb` data is present.
+  </Card>
+</CardGroup>
+
+### Data read from W&B
+
+`analysis.py` calls `run.scan_history()` and collects rows that contain both `width` and `batch_size` keys:
+
+```python
+data.append({
+    'width':                 row.get('width'),
+    'batch_size':            row.get('batch_size'),
+    'latency_per_sample_ms': row.get('latency_per_sample_ms', 0),
+    'energy_per_sample_mj':  row.get('energy_per_sample_mj', 0),
+    'avg_power_mw':          row.get('avg_power_mw', 0),
+    'memory_mb':             row.get('memory_mb', 0),
+    'accuracy':              row.get('accuracy', 0),
+})
+```
+
+These columns are logged by `eval.py` during the sweep evaluation run.
+
+---
+
+## eval_variance.py — GPU/CPU variance and throughput analysis
+
+`eval_variance.py` downloads trained model artifacts from a W&B sweep, runs each model on both CUDA and CPU at multiple batch sizes for a configurable number of iterations, and generates a richer set of plots. On Jetson devices it also measures energy across three INA3221 power rails (`VDD_IN`, `VDD_CPU_GPU_CV`, `VDD_SOC`).
+
+### Configuration
+
+```yaml
+# eval_variance_config.yaml
+project: edgeff-network-width
+sweep_id: 9xqabsi3
+
+dataset: MNIST           # MNIST | FMNIST | SVHN | CIFAR10
+
+iterations: 50           # inference iterations per (width, batch_size, device)
+batch_sizes: [1, 8, 32, 128, 512]
+num_samples: 10000       # test samples used for batch inference
+per_sample_count: 100    # samples measured at batch_size=1 for histogram
+
+skip_cpu: false
+skip_cuda: false
+skip_energy: false       # set true on non-Jetson machines
+
+hw_interval_ms: 100      # INA3221 sampling interval (ms)
+output_dir: "."
+```
+
+### Running
+
+<Tabs>
+  <Tab title="Config file">
+    ```bash
+    python eval_variance.py --config eval_variance_config.yaml
+    ```
+  </Tab>
+  <Tab title="CLI flags">
+    ```bash
+    python eval_variance.py \
+      --sweep-id 9xqabsi3 \
+      --iterations 50 \
+      --batch-sizes "1,8,32,128,512" \
+      --num-samples 10000 \
+      --output-dir ./results
+    ```
+  </Tab>
+  <Tab title="Skip CPU for speed">
+    ```bash
+    python eval_variance.py \
+      --config eval_variance_config.yaml \
+      --skip-cpu
+    ```
+  </Tab>
+</Tabs>
+
+<Note>
+  A warmup run is discarded before timing for each `(model, batch_size, device)` combination. Models are loaded fresh to each device rather than transferred, avoiding transfer timing bias.
+</Note>
+
+### Generated plots
+
+<CardGroup cols={2}>
+  <Card title="violin_latency_by_width.png" icon="chart-bar">
+    Side-by-side CUDA (green) and CPU (red) violin plots of per-sample latency at `batch_size=32`, one violin per network width. Annotated with mean (μ) and standard deviation (σ).
+  </Card>
+  <Card title="violin_energy_VDD_IN_by_width.png" icon="chart-bar">
+    Energy distribution per width from the `VDD_IN` (total system) power rail. Only generated on Jetson. Also produced for `VDD_CPU_GPU_CV` and `VDD_SOC`.
+  </Card>
+  <Card title="throughput_vs_batchsize.png" icon="chart-line">
+    Throughput (samples/sec) vs batch size for each width, one subplot per width. CUDA and CPU lines shown with error bars. X axis is log2-scaled.
+  </Card>
+  <Card title="energy_VDD_IN_vs_batchsize.png" icon="chart-line">
+    Energy per sample (mJ) vs batch size for each width, comparing CUDA and CPU on the `VDD_IN` rail. Separate files are generated for each rail.
+  </Card>
+  <Card title="speedup_heatmap.png" icon="table-cells">
+    GPU speedup ratio (CPU time ÷ GPU time) as a 2-D heatmap over width × batch size. Values above 1.0 mean GPU is faster; annotated in each cell.
+  </Card>
+  <Card title="energy_heatmap_VDD_IN_cuda.png" icon="table-cells">
+    Energy per sample heatmap for the `VDD_IN` rail on CUDA, using `YlOrRd` colormap. A separate file is produced per rail and per device.
+  </Card>
+  <Card title="per_sample_histogram.png" icon="chart-bar">
+    Overlaid density histogram of latencies measured at `batch_size=1`, comparing CUDA and CPU per width.
+  </Card>
+  <Card title="energy_rails_comparison.png" icon="chart-line">
+    Line plot comparing mean energy per sample across all three power rails at `batch_size=32`, side by side for CUDA and CPU.
+  </Card>
+</CardGroup>
+
+### CSV outputs
+
+In addition to plots, the script saves two CSV files to `output_dir`:
+
+| File | Contents |
+|------|----------|
+| `latency_measurements.csv` | Raw per-iteration measurements: `width`, `batch_size`, `device`, `iteration`, `latency_per_sample_ms`, `throughput_samples_sec`, and per-rail energy columns when available |
+| `latency_stats.csv` | Aggregated statistics per `(width, batch_size, device)`: mean, std, min, max, p5, p95 latency; mean/std throughput; per-rail energy mean/std |
+
+### Data read from W&B
+
+`eval_variance.py` reads model artifacts from the sweep via `wandb.Api().sweep(project/sweep_id).runs`, then for each run downloads the artifact with `type='model'`. The `width` metadata field on the artifact is used to label plots. All measurements are logged back to W&B as a `variance-eval` job type run:
+
+```python
+wandb.init(project=project_name, job_type='variance-eval', config={
+    'sweep_id': sweep_id,
+    'iterations': iterations,
+    'batch_sizes': batch_sizes,
+    'num_samples': num_samples,
+    'dataset': dataset_name,
+    'devices': devices,
+    'energy_measurement': energy_available,
+})
+```
+
+Per-iteration metrics logged include `width`, `batch_size`, `device`, `latency_per_sample_ms`, `throughput_samples_sec`, and per-rail energy/power columns when a Jetson INA3221 sensor is detected.
+
+<Tip>
+  Set `skip_energy: true` in the config when running on a non-Jetson machine. The script gracefully falls back to latency-only measurement — all latency and throughput plots are still generated.
+</Tip>
+
+---
+
+## Prerequisites
+
+<Steps>
+  <Step title="Set WANDB_API_KEY">
+    Both scripts read your API key from a `.env` file at the EdgeFF project root:
+
+    ```bash
+    # .env
+    WANDB_API_KEY=your_key_here
+    ```
+  </Step>
+  <Step title="Install dependencies">
+    ```bash
+    pip install wandb matplotlib pandas numpy python-dotenv
+    ```
+
+    For energy measurement on Jetson, `tegrats_monitor` must also be available.
+  </Step>
+  <Step title="Complete a training sweep">
+    `eval.py` and `eval_variance.py` both require a completed W&B sweep with model artifacts logged. Run training with `Main.py` (or `run_sweep.py`) before running analysis.
+  </Step>
+</Steps>

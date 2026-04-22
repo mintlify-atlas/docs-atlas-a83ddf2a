@@ -1,0 +1,301 @@
+---
+title: "Configure EdgeFF training runs"
+description: "Full reference for EdgeFF CLI arguments: network architecture, training epochs, batch sizes, dataset selection, hardware monitoring, and W&B project settings."
+---
+
+Every aspect of an EdgeFF training run is controlled through command-line arguments passed to `Main.py`. There are no separate config files for individual runs — arguments cover network architecture, training duration, dataset selection, hardware monitoring on NVIDIA Jetson devices, and Weights & Biases project settings. The sections below document each argument with its type, default, and usage guidance.
+
+## Quick start examples
+
+<CodeGroup>
+
+```bash MNIST baseline
+python Main.py \
+  --dataset MNIST \
+  --layers "784,200,200,10" \
+  --rep-epochs 10 \
+  --softmax-epochs 10
+```
+
+```bash CIFAR10 wide network
+python Main.py \
+  --dataset CIFAR10 \
+  --layers "3072,2000,10" \
+  --rep-epochs 20 \
+  --softmax-epochs 20 \
+  --train-batch-size 128 \
+  --seed 42
+```
+
+```bash Evaluate saved model only
+python Main.py \
+  --dataset MNIST \
+  --layers "784,500,500,10" \
+  --no-train
+```
+
+```bash W&B project with GPU disabled
+python Main.py \
+  --dataset FMNIST \
+  --layers "784,1000,10" \
+  --project my-ff-experiments \
+  --no-cuda true
+```
+
+</CodeGroup>
+
+## Network architecture
+
+<AccordionGroup>
+  <Accordion title="--layers" defaultOpen>
+    **Type:** `str` — **Default:** `"784,100,100,100"`
+
+    Comma-separated list of layer sizes, starting with the input dimension and ending with the number of output classes. The first value must match the flattened input size of the chosen dataset (`784` for MNIST/FMNIST, `3072` for SVHN/CIFAR10). If it does not, `Main.py` prints a warning and auto-corrects the first value before training.
+
+    ```bash
+    # 1 hidden layer, width 500
+    python Main.py --layers "784,500,10"
+
+    # 2 hidden layers, width 200 each
+    python Main.py --layers "784,200,200,10"
+
+    # Deep network for CIFAR10
+    python Main.py --dataset CIFAR10 --layers "3072,1000,1000,10"
+    ```
+
+    <Note>
+      The number of hidden layers determines the number of FF representation layers and the number of independent softmax classifiers trained in Phase 2. A `--layers "784,A,B,10"` spec produces two representation layers and two softmax heads.
+    </Note>
+  </Accordion>
+</AccordionGroup>
+
+## Training duration
+
+<AccordionGroup>
+  <Accordion title="--rep-epochs" defaultOpen>
+    **Type:** `int` — **Default:** `10`
+
+    Number of epochs for Phase 1 (Forward-Forward representation learning). Each epoch iterates over the full training set in mini-batches, constructing positive and negative sample pairs and updating each representation layer independently.
+
+    ```bash
+    python Main.py --rep-epochs 20
+    ```
+  </Accordion>
+
+  <Accordion title="--softmax-epochs">
+    **Type:** `int` — **Default:** `10`
+
+    Number of epochs for Phase 2 (softmax classifier training). Each epoch iterates over the training set using neutral label embeddings (label pixels set to `0.1`) to train the softmax heads on top of the frozen representations.
+
+    ```bash
+    python Main.py --softmax-epochs 20
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Batch sizes
+
+<AccordionGroup>
+  <Accordion title="--train-batch-size" defaultOpen>
+    **Type:** `int` — **Default:** `256`
+
+    Mini-batch size for the training `DataLoader`. Both Phase 1 and Phase 2 use this batch size. Reducing it can help on devices with limited GPU memory when using wide layers on 3072-dimensional inputs (SVHN, CIFAR10).
+
+    ```bash
+    python Main.py --train-batch-size 512   # larger, faster on modern GPUs
+    python Main.py --train-batch-size 128   # smaller, lower memory footprint
+    ```
+  </Accordion>
+
+  <Accordion title="--test-batch-size">
+    **Type:** `int` — **Default:** `512`
+
+    Batch size used for both the validation `DataLoader` and the test `DataLoader`. Does not affect training, only the throughput of evaluation passes.
+
+    ```bash
+    python Main.py --test-batch-size 1024
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Dataset and splits
+
+<AccordionGroup>
+  <Accordion title="--dataset" defaultOpen>
+    **Type:** `str` — **Default:** `"MNIST"` — **Choices:** `MNIST`, `FMNIST`, `SVHN`, `CIFAR10`
+
+    Dataset to download and train on. See [Supported datasets](/training/datasets) for input dimensions, normalization statistics, and download sizes.
+
+    ```bash
+    python Main.py --dataset SVHN --layers "3072,500,10"
+    ```
+  </Accordion>
+
+  <Accordion title="--val-size">
+    **Type:** `int` — **Default:** `10000`
+
+    Number of samples to hold out from the training set for validation. The split is performed with `torch.utils.data.random_split` using `--seed` for reproducibility. The remaining `len(full_train) - val_size` examples form the training subset.
+
+    ```bash
+    python Main.py --val-size 5000
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Reproducibility
+
+<AccordionGroup>
+  <Accordion title="--seed" defaultOpen>
+    **Type:** `int` — **Default:** `0`
+
+    Random seed applied to Python's `random`, NumPy, and PyTorch before data loading and training. Also controls the train/validation split. When running a W&B sweep, the sweep agent overrides this value and re-applies all seeds before each run.
+
+    ```bash
+    python Main.py --seed 42
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Logging and progress
+
+<AccordionGroup>
+  <Accordion title="--log-interval" defaultOpen>
+    **Type:** `int` — **Default:** `10`
+
+    How many mini-batches to process between terminal progress prints during both Phase 1 and Phase 2. Does not affect W&B logging, which happens once per epoch.
+
+    ```bash
+    python Main.py --log-interval 50   # less frequent console output
+    python Main.py --log-interval 1    # log every batch
+    ```
+  </Accordion>
+
+  <Accordion title="--project">
+    **Type:** `str` — **Default:** `"edgeff"`
+
+    W&B project name. Runs are grouped under this project in the W&B dashboard. When running sweeps, pass the same project name to both `run_sweep.py` and `Main.py` (or rely on the sweep agent to propagate it).
+
+    ```bash
+    python Main.py --project my-ff-experiments
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Final accuracy sampling
+
+These arguments control how many examples are used to compute the summary metrics logged to W&B at the end of each run under the `final/` prefix.
+
+<AccordionGroup>
+  <Accordion title="--final-train-sample">
+    **Type:** `int` — **Default:** `5000`
+
+    Number of training examples used to compute `final/train_accuracy_sample`. The first `N` examples from `train_inputs_full` are used — this is a fast proxy for full training accuracy.
+  </Accordion>
+
+  <Accordion title="--final-val-sample">
+    **Type:** `int` — **Default:** `2000`
+
+    Number of validation examples used to compute `final/val_accuracy_sample`. Uses the first `N` examples from `val_inputs_full`.
+  </Accordion>
+
+  <Accordion title="--log-val-samples">
+    **Type:** `int` — **Default:** `1000`
+
+    Number of validation samples used for the per-epoch `sample_val_accuracy` logging during both training phases. Taken from the first batch of `val_loader`. Reducing this speeds up mid-training W&B logging on large models.
+  </Accordion>
+</AccordionGroup>
+
+## Hardware monitoring
+
+These arguments control Jetson-specific hardware telemetry via `tegrastats` and the INA3221 power sensor.
+
+<AccordionGroup>
+  <Accordion title="--enable-hw-monitor" defaultOpen>
+    **Type:** `bool` (flag) — **Default:** `True`
+
+    Enable hardware monitoring using `tegrastats` and INA3221 if available. When active, evaluation switches to `Evaluation.eval_with_inference_measurement()`, which records power draw, GPU temperature, and GPU utilisation alongside accuracy metrics.
+
+    Monitoring is silently skipped if `tegrastats` is not found in `PATH` or if the `tegrats_monitor` module cannot be imported. This flag has no effect on non-Jetson hardware.
+
+    ```bash
+    python Main.py --enable-hw-monitor        # enabled (default)
+    ```
+
+    <Note>
+      Despite the `--enable-hw-monitor` flag, there is no `--no-enable-hw-monitor` complement. Hardware monitoring is always attempted when `True` and gracefully skipped when the required binaries are absent.
+    </Note>
+  </Accordion>
+
+  <Accordion title="--hw-interval-ms">
+    **Type:** `int` — **Default:** `500`
+
+    Sampling interval for the `tegrastats` background thread, in milliseconds. Lower values increase telemetry resolution but add overhead. Relevant only when hardware monitoring is active.
+
+    ```bash
+    python Main.py --hw-interval-ms 250   # sample every 250 ms
+    python Main.py --hw-interval-ms 1000  # sample every second
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Device selection
+
+<AccordionGroup>
+  <Accordion title="--no-cuda" defaultOpen>
+    **Type:** `bool` — **Default:** `False`
+
+    Disable CUDA even when a GPU is available. Accepts `true` or `false` as a string value (not a flag). Set to `true` to force CPU execution, which is useful for profiling CPU-only inference or when running on hardware without a compatible GPU driver.
+
+    ```bash
+    python Main.py --no-cuda true    # force CPU
+    python Main.py --no-cuda false   # use GPU if available (default)
+    ```
+
+    <Tip>
+      In W&B sweeps, `no-cuda` is a sweep parameter with values `[true, false]`, which lets the sweep compare CPU and GPU training in the same grid search.
+    </Tip>
+  </Accordion>
+</AccordionGroup>
+
+## Evaluation-only mode
+
+<AccordionGroup>
+  <Accordion title="--no-train" defaultOpen>
+    **Type:** `bool` (store_true flag)
+
+    Skip both training phases and load an existing model from `model/temp_` next to `Main.py`. Evaluation runs on train, validation, and test splits as normal and metrics are logged to W&B. Use this to re-evaluate a saved checkpoint without retraining.
+
+    ```bash
+    python Main.py \
+      --dataset MNIST \
+      --layers "784,500,10" \
+      --no-train
+    ```
+
+    <Warning>
+      The saved model file is always named `temp_` regardless of dataset or architecture. If you train multiple configurations, each new training run overwrites the previous checkpoint. Copy the file to a new name before starting a second run if you need to preserve it.
+    </Warning>
+  </Accordion>
+</AccordionGroup>
+
+## All arguments at a glance
+
+| Argument | Type | Default | Description |
+|---|---|---|---|
+| `--layers` | `str` | `"784,100,100,100"` | Comma-separated layer sizes including input dim |
+| `--rep-epochs` | `int` | `10` | Phase 1 representation training epochs |
+| `--softmax-epochs` | `int` | `10` | Phase 2 softmax classifier epochs |
+| `--train-batch-size` | `int` | `256` | Mini-batch size for training |
+| `--test-batch-size` | `int` | `512` | Batch size for validation and test loaders |
+| `--val-size` | `int` | `10000` | Validation samples split from training set |
+| `--dataset` | `str` | `"MNIST"` | Dataset: `MNIST`, `FMNIST`, `SVHN`, `CIFAR10` |
+| `--no-train` | flag | `False` | Skip training; evaluate saved model only |
+| `--project` | `str` | `"edgeff"` | W&B project name |
+| `--seed` | `int` | `0` | Random seed for splits and training |
+| `--log-val-samples` | `int` | `1000` | Validation samples for per-epoch W&B logging |
+| `--final-train-sample` | `int` | `5000` | Training samples for final accuracy metric |
+| `--final-val-sample` | `int` | `2000` | Validation samples for final accuracy metric |
+| `--log-interval` | `int` | `10` | Batches between terminal progress prints |
+| `--enable-hw-monitor` | `bool` | `True` | Enable tegrastats + INA3221 monitoring |
+| `--hw-interval-ms` | `int` | `500` | Hardware sampling interval in milliseconds |
+| `--no-cuda` | `bool` | `False` | Disable CUDA (`true` or `false` string) |

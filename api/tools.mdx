@@ -1,0 +1,165 @@
+---
+title: "Analysis tools for confidence thresholds"
+description: "API reference for EdgeFF's tools module, providing analysis_val_set to compute per-layer confidence thresholds used in early-exit inference."
+---
+
+Early-exit inference in EdgeFF works by checking, after each layer, whether the softmax output is confident enough to stop and return a prediction rather than proceeding to deeper layers. The threshold for "confident enough" is not fixed: it is calibrated per-layer on the validation set by `analysis_val_set`. The function returns two lists — `mean` and `std` — one entry per layer, and the threshold for layer `i` is defined as `mean[i] - std[i]`. This threshold is then consumed by `Net.check_confidence` during `light_predict_one_sample`.
+
+---
+
+## `analysis_val_set`
+
+Runs `Net.light_predict_analysis` over the validation set in batches of 1000 samples to collect per-layer softmax outputs and predictions. It then calls `calculate_goodness_distributions` for each layer to compute mean and standard deviation of the max-softmax confidence for correctly classified samples, and returns these as two parallel lists.
+
+```python tools.py
+def analysis_val_set(model, inputs, targets):
+    num_layers = len(model.layers)
+    num_val_samples = 10000
+    batch_size = 1000
+    num_batches = int(num_val_samples / batch_size)
+    chunk_indices_validation = np.array_split(
+        range(0, num_val_samples), num_batches
+    )
+
+    softmax_output_on_layer = np.zeros((num_layers, num_val_samples, 10))
+    y_predicted_on_layer    = np.zeros((num_layers, num_val_samples))
+
+    for i in range(num_batches):
+        x_ = inputs[chunk_indices_validation[i]]
+        temp_y, temp_goodness, temp_softmax = model.light_predict_analysis(
+            x=x_, num_layers=num_layers
+        )
+        y_predicted_on_layer[:, chunk_indices_validation[i]] = temp_y
+        softmax_output_on_layer[:, chunk_indices_validation[i], :] = temp_softmax
+
+    mean, std = [], []
+    for i in range(num_layers):
+        temp_mean, temp_std = calculate_goodness_distributions(
+            softmax_output_on_layer[i, :, :],
+            y_predicted_on_layer[i, :],
+            targets.detach().cpu().numpy(),
+            num_layers,
+        )
+        mean.append(temp_mean)
+        std.append(temp_std)
+
+    return mean, std
+```
+
+### Parameters
+
+<ParamField path="model" type="Net" required>
+  A fully trained `Net` instance. Both representation layers and softmax layers must have been trained before calling this function, because it calls `light_predict_analysis` which runs a full forward pass through all layers and softmax heads.
+</ParamField>
+
+<ParamField path="inputs" type="torch.Tensor" required>
+  Validation set input tensor. The function uses the first 10,000 samples (`inputs[:10000]`). The tensor must be on the same device as the model.
+</ParamField>
+
+<ParamField path="targets" type="torch.Tensor" required>
+  Integer ground-truth labels of shape `(N,)`. Only the first 10,000 are used, corresponding to the samples drawn from `inputs`.
+</ParamField>
+
+### Return value
+
+<ResponseField name="mean" type="list[float]">
+  A list of length `num_layers`. `mean[i]` is the average max-softmax confidence observed at layer `i` for correctly classified validation samples, averaged over all 10 classes.
+</ResponseField>
+
+<ResponseField name="std" type="list[float]">
+  A list of length `num_layers`. `std[i]` is the average standard deviation of max-softmax confidence at layer `i` for correctly classified validation samples.
+</ResponseField>
+
+### How the thresholds are used
+
+`Net.check_confidence` computes the threshold for layer `i` as `mean[i] - std[i]` and compares it against `torch.max(softmax_output)`:
+
+```python Train.py
+def check_confidence(self, layer_num, confidence_mean_vec,
+                     confidence_std_vec, softmax_layer_output_l):
+    threshold = confidence_mean_vec[layer_num] - confidence_std_vec[layer_num]
+    return torch.max(softmax_layer_output_l) > threshold
+```
+
+Subtracting one standard deviation from the mean creates a threshold that accepts roughly the top 84% of confident predictions at each layer, allowing early exit for clear-cut samples while deferring ambiguous ones to deeper layers.
+
+### Usage example
+
+```python
+from tools import analysis_val_set
+from Evaluation import eval_val_set_light
+
+# Compute thresholds on the validation set
+mean_list, std_list = analysis_val_set(model, val_inputs, val_targets)
+
+# Use thresholds for early-exit evaluation
+eval_val_set_light(model, val_inputs, val_targets, mean_list, std_list)
+
+# Or pass directly to light inference on new data
+pred, layers_used = model.light_predict_one_sample(
+    x_new, mean_list, std_list
+)
+```
+
+<Warning>
+  `analysis_val_set` always uses exactly 10,000 samples. If your validation set is smaller than 10,000, `np.array_split` will silently produce some empty chunks and the statistics will be unreliable. Ensure your validation set has at least 10,000 samples before calling this function.
+</Warning>
+
+<Note>
+  The function prints per-class mean and standard deviation to stdout via `calculate_goodness_distributions`. These prints are for inspection only and can be suppressed by redirecting stdout if needed.
+</Note>
+
+---
+
+## `calculate_goodness_distributions`
+
+Computes the mean and standard deviation of the max-softmax score for correctly predicted samples, averaged across all 10 classes. It also computes the same statistics for incorrect labels (printed to stdout but not returned). This function is called internally by `analysis_val_set` once per layer.
+
+```python tools.py
+def calculate_goodness_distributions(
+    matrix, y_predicted_on_layer, targets, num_layers
+):
+    mean_all = 0
+    std_all  = 0
+
+    for col_index in range(10):
+        for row_index in range(10):
+            indices_correct = np.where(
+                (targets == col_index) & (targets == y_predicted_on_layer)
+            )
+            if row_index == col_index:
+                mean_all += np.mean(matrix[indices_correct, row_index][0])
+                std_all  += np.std(matrix[indices_correct, row_index][0])
+
+    mean_all /= 10
+    std_all  /= 10
+    return mean_all, std_all
+```
+
+### Parameters
+
+<ParamField path="matrix" type="numpy.ndarray" required>
+  Softmax output array of shape `(N, 10)` for a single layer, where `N` is the number of validation samples. `matrix[i, j]` is the softmax probability assigned to class `j` for sample `i`.
+</ParamField>
+
+<ParamField path="y_predicted_on_layer" type="numpy.ndarray" required>
+  Predicted class indices of shape `(N,)` produced by the softmax head at this layer. Used to identify correctly classified samples (those where `targets == y_predicted_on_layer`).
+</ParamField>
+
+<ParamField path="targets" type="numpy.ndarray" required>
+  Ground-truth integer labels of shape `(N,)`.
+</ParamField>
+
+<ParamField path="num_layers" type="int" required>
+  Total number of layers in the network. This parameter is accepted for API consistency but is not used in the current implementation.
+</ParamField>
+
+### Return value
+
+<ResponseField name="mean_all" type="float">
+  Average confidence (softmax score at the correct class position) across all 10 classes, computed only over correctly classified samples.
+</ResponseField>
+
+<ResponseField name="std_all" type="float">
+  Average standard deviation of confidence across all 10 classes, computed only over correctly classified samples.
+</ResponseField>

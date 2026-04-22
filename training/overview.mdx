@@ -1,0 +1,187 @@
+---
+title: "Training Forward-Forward networks with EdgeFF"
+description: "Overview of EdgeFF's two-phase training pipeline: representation layer training with positive/negative samples followed by softmax classifier training."
+---
+
+EdgeFF trains a Forward-Forward network in two sequential phases, both orchestrated by `Main.py`. Phase 1 trains the representation layers using a contrastive goodness objective — each layer sees mini-batches of positive samples (correct label embedded) and negative samples (wrong label embedded) and learns to separate them. Phase 2 trains a softmax classifier on top of the frozen representation layers using standard cross-entropy loss. All training is tracked in Weights & Biases and the final model is saved to disk as a W&B artifact.
+
+## Phase 1: Representation layer training
+
+During Phase 1, `Main.py` builds positive and negative versions of each mini-batch before passing them to `Net.train()`. For each sample, a random incorrect label is chosen to form the negative pair.
+
+```python
+for epoch in range(representation_epochs):
+    total_train = len(train_loader.dataset)
+    for batch_idx, (batch_inputs, batch_targets) in enumerate(train_loader):
+        batch_inputs = batch_inputs.to(device)
+        batch_targets = batch_targets.to(device)
+
+        # Create positive and negative samples for FF representation training
+        x_pos_batch = overlay_y_on_x(batch_inputs, batch_targets, onehot_max_value, is_color)
+        # Negative labels: choose random incorrect label per sample
+        y_neg_batch = batch_targets.clone()
+        for idx, y_samp in enumerate(batch_targets):
+            allowed = list(range(10))
+            allowed.remove(y_samp.item())
+            y_neg_batch[idx] = torch.tensor(np.random.choice(allowed))
+        x_neg_batch = overlay_y_on_x(batch_inputs, y_neg_batch, onehot_max_value, is_color)
+        model.train(x_pos_batch, x_neg_batch)
+
+        if batch_idx % args.log_interval == 0:
+            processed = (batch_idx + 1) * batch_inputs.shape[0]
+            pct = processed / total_train
+            print(f'Rep Epoch: {epoch+1}/{representation_epochs} '
+                  f'[{processed}/{total_train} ({pct:.0%})]')
+
+    # Log sample validation accuracy after each epoch
+    with torch.no_grad():
+        preds = model.predict_one_pass(val_subset_inputs, batch_size=val_subset_inputs.shape[0])
+        sample_val_acc = (preds.cpu() == val_subset_targets.cpu()).float().mean().item()
+    wandb_run.log({'epoch': epoch, 'phase': 'representation', 'sample_val_accuracy': sample_val_acc})
+```
+
+Inside `Net.train()`, positive and negative activations are passed through each `Layer` in sequence. Each `Layer` computes a goodness-based contrastive loss and returns detached outputs so no gradient crosses layer boundaries:
+
+```python
+# Layer.train() from Train.py
+def train(self, x_pos, x_neg):
+    for i in range(self.num_iterations):
+        g_pos = self.forward(x_pos).pow(2).mean(1)
+        g_neg = self.forward(x_neg).pow(2).mean(1)
+        # The following loss pushes pos (neg) samples to
+        # values larger (smaller) than the self.threshold.
+        loss = torch.log(1 + torch.exp(torch.cat([
+            -g_pos + self.threshold,
+            g_neg - self.threshold]))).mean()
+        self.opt.zero_grad()
+        # this backward just compute the derivative and hence
+        # is not considered backpropagation.
+        loss.backward()
+        self.opt.step()
+    return self.forward(x_pos).detach(), self.forward(x_neg).detach()
+```
+
+The goodness threshold is fixed at `2.0`. Adam runs at `lr=0.03`. Each layer performs exactly one gradient update per forward call (`num_iterations = 1`).
+
+## Phase 2: Softmax layer training
+
+Phase 2 trains the `SoftmaxLayer` classifiers using neutral label embeddings — the label pixels are set to `0.1` so the classifier operates on label-free representations. A cross-entropy loss updates the softmax head for each hidden layer.
+
+```python
+for epoch in range(softmax_epochs):
+    total_train = len(train_loader.dataset)
+    for batch_idx, (batch_inputs, batch_targets) in enumerate(train_loader):
+        batch_inputs = batch_inputs.to(device)
+        batch_targets = batch_targets.to(device)
+
+        x_neutral_batch = overlay_on_x_neutral(batch_inputs, is_color)
+        model.train_softmax_layer(x_neutral_batch, batch_targets, batch_inputs.shape[0], layers)
+        if batch_idx % args.log_interval == 0:
+            processed = (batch_idx + 1) * batch_inputs.shape[0]
+            pct = processed / total_train
+            print(f'Softmax Epoch: {epoch+1}/{softmax_epochs} '
+                  f'[{processed}/{total_train} ({pct:.0%})]')
+
+    with torch.no_grad():
+        preds = model.predict_one_pass(val_subset_inputs, batch_size=val_subset_inputs.shape[0])
+        sample_val_acc = (preds.cpu() == val_subset_targets.cpu()).float().mean().item()
+    wandb_run.log({'epoch': epoch, 'phase': 'softmax', 'sample_val_accuracy': sample_val_acc})
+```
+
+Each `SoftmaxLayer` receives the **concatenated activations** of all preceding hidden layers, so the classifier for layer `d` has access to representations from layers `1` through `d`. The layer uses Xavier uniform initialisation, Adam at `lr=0.03`, and cross-entropy loss.
+
+<Note>
+  The representation layers are not frozen in the traditional sense — they simply receive no gradient during Phase 2 because `train_softmax_layer` only calls `layer.forward()` and not `layer.train()`. No `.requires_grad_(False)` is needed.
+</Note>
+
+## Model saving
+
+After both training phases complete, the model is saved to a `model/` subdirectory next to `Main.py` using `torch.save`:
+
+```python
+name = 'temp_'
+model_dir = os.path.join(os.path.split(os.path.realpath(__file__))[0], 'model')
+os.makedirs(model_dir, exist_ok=True)
+model_path = os.path.join(model_dir, name)
+torch.save(model, model_path)
+```
+
+The saved file includes the full `Net` object (weights, layer structure, `onehot_max_value`, and `is_color` flag). You can reload it with `torch.load` for evaluation or inference.
+
+## W&B artifact logging
+
+Two artifacts are logged per run:
+
+- **`ff-source` (type: `code`)** — Logged at the start of each run. Contains `Main.py`, `Train.py`, `Evaluation.py`, `tools.py`, and `tegrats_monitor.py` (when present). Provides full reproducibility for every experiment recorded in W&B.
+
+- **`trained-model` (type: `model`)** — Logged after training completes. Contains the saved model checkpoint with metadata fields: `layers`, `width` (first hidden layer size), `dataset`, and `seed`.
+
+```python
+# Model artifact with metadata
+model_artifact = wandb.Artifact('trained-model', type='model')
+model_artifact.add_file(model_path)
+width = layers[1] if len(layers) > 1 else 0
+model_artifact.metadata = {
+    'layers': layers,
+    'width': width,
+    'dataset': args.dataset,
+    'seed': args.seed
+}
+wandb_run.log_artifact(model_artifact)
+```
+
+## Hardware monitor lifecycle
+
+When `--enable-hw-monitor` is set and `tegrastats` is present in `PATH`, a `TegratsMonitor` starts immediately after `wandb.init()` and stops just before `wandb_run.finish()`. The monitor runs in a background thread and samples at `--hw-interval-ms` milliseconds (default: 500 ms). If the monitor is active, evaluation calls `Evaluation.eval_with_inference_measurement()` instead of the standard evaluation path, which records power, temperature, and GPU utilisation alongside accuracy metrics.
+
+```
+wandb.init()
+   │
+   ▼
+TegratsMonitor.start()           ← hardware sampling begins
+   │
+   ▼
+Phase 1: representation training
+Phase 2: softmax training
+torch.save(model)
+   │
+   ▼
+Evaluation (train / test / val)  ← hw metrics captured per split
+   │
+   ▼
+TegratsMonitor.stop()            ← hardware sampling ends
+wandb_run.finish()
+```
+
+<Note>
+  On non-Jetson hardware where `tegrastats` is not installed, `--enable-hw-monitor` has no effect. The flag defaults to `True` but is silently skipped when the binary is absent.
+</Note>
+
+## Final metrics
+
+At the end of every run, three scalar summary metrics are logged to W&B under the `final/` prefix:
+
+| Metric | Description |
+|--------|-------------|
+| `final/test_accuracy` | Accuracy on the full held-out test set. This is the **sweep optimisation target**. |
+| `final/train_accuracy_sample` | Accuracy on the first `--final-train-sample` training examples (default: 5000). |
+| `final/val_accuracy_sample` | Accuracy on the first `--final-val-sample` validation examples (default: 2000). |
+
+These are computed with a single `predict_one_pass` call and logged together as a dict before `wandb_run.finish()`.
+
+## Continue reading
+
+<CardGroup cols={2}>
+  <Card title="Datasets" icon="database" href="/training/datasets">
+    Input dimensions, normalization stats, and train/val/test splits for all four supported datasets.
+  </Card>
+  <Card title="Configuration" icon="sliders" href="/training/configuration">
+    Complete CLI argument reference for controlling architecture, epochs, batch sizes, and W&B settings.
+  </Card>
+  <Card title="Hyperparameter sweeps" icon="chart-scatter" href="/training/hyperparameter-sweeps">
+    Run automated grid or random searches across datasets, widths, and seeds using W&B sweep agents.
+  </Card>
+  <Card title="Evaluation" icon="chart-bar" href="/evaluation/standard-evaluation">
+    Evaluate saved models on train, validation, and test splits with accuracy and F1-score reporting.
+  </Card>
+</CardGroup>

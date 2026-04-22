@@ -1,0 +1,210 @@
+---
+title: "Profile inference energy and latency per sample"
+description: "Measure per-sample inference energy in millijoules and latency in milliseconds using EdgeFF's InferenceMetrics system on NVIDIA Jetson Orin hardware."
+---
+
+EdgeFF includes a timestamp-based inference profiling system that measures how much energy and time each sample consumes during a forward pass. The measurement runs asynchronously alongside `TegratsMonitor`'s background thread: power readings are continuously collected with wall-clock timestamps, and a time window around the inference call is used to extract the relevant samples. This approach adds no overhead to the inference path itself.
+
+## How it works
+
+The system is built around three cooperating pieces in `tegrats_monitor.py`:
+
+1. **`TegratsMonitor.power_history`** — a rolling buffer holding the last 1000 `(unix_timestamp, VDD_IN_power_mw)` tuples, written on every tegrastats sample.
+2. **`TegratsMonitor.start_inference_measurement()`** — creates a new `InferenceMetrics` object, records `start_time = time.time()`, and seeds it with all samples currently in `power_history`.
+3. **`TegratsMonitor.stop_inference_measurement(batch_size)`** — records `end_time = time.time()`, calls `InferenceMetrics.calculate_metrics(batch_size)`, resets the active measurement, and returns the metrics dict.
+
+```
+time ──────────────────────────────────────────────────────►
+
+  power_history: [(t0,P0), (t1,P1), (t2,P2), (t3,P3), (t4,P4), ...]
+                                  │                   │
+                        start_inference_measurement() │
+                                  │                   │
+                                  ├──── inference ────┤
+                                  │                   │
+                                  │         stop_inference_measurement(N)
+                                  │
+                       relevant = [(t2,P2), (t3,P3)]   ← filtered to [start, end]
+```
+
+## `InferenceMetrics` class
+
+`InferenceMetrics` is a lightweight data class that holds the time window and power samples for a single inference measurement.
+
+```python
+class InferenceMetrics:
+    start_time: float        # unix timestamp at inference start
+    end_time: float          # unix timestamp at inference end
+    power_samples: list      # [(timestamp, power_mw), ...]
+```
+
+It is not instantiated directly. `TegratsMonitor.start_inference_measurement()` creates and returns it, and `TegratsMonitor.stop_inference_measurement()` finalises it.
+
+### Sample filtering
+
+`calculate_metrics()` filters `power_samples` to those whose timestamps fall within `[start_time, end_time]`. If no samples land inside the window — which can happen when inference is faster than the polling interval — the method falls back to the closest sample before the window and the closest sample after, ensuring at least one data point is always used.
+
+```python
+# From tegrats_monitor.py:calculate_metrics()
+relevant_samples = [
+    (ts, power) for ts, power in self.power_samples
+    if self.start_time <= ts <= self.end_time
+]
+
+if not relevant_samples:
+    before = [s for s in self.power_samples if s[0] <= self.start_time]
+    after  = [s for s in self.power_samples if s[0] >= self.end_time]
+    if before and after:
+        relevant_samples = [before[-1], after[0]]
+    elif before:
+        relevant_samples = [before[-1]]
+    elif after:
+        relevant_samples = [after[0]]
+```
+
+## Metric calculation
+
+All four derived metrics are computed from the filtered samples and the elapsed wall-clock time:
+
+| Metric | Formula |
+|---|---|
+| `latency_ms` | `(end_time − start_time) × 1000` |
+| `avg_power_mw` | `mean(power_mw for each relevant sample)` |
+| `total_energy_mj` | `avg_power_mw × (end_time − start_time)` |
+| `energy_per_sample_mj` | `total_energy_mj / batch_size` |
+| `latency_per_sample_ms` | `latency_ms / batch_size` |
+
+The energy formula follows the physics definition: Energy (mJ) = Power (mW) × Time (s). The VDD_IN channel — total module power — is used as the power source, so the measurement includes the entire board draw, not just the GPU.
+
+## Returned metrics dict
+
+`stop_inference_measurement(batch_size)` returns `None` if no power samples were collected, or a dict with these keys:
+
+```python
+{
+    'inference/total_batch_latency_ms':       float,  # wall-clock time for entire batch
+    'inference/latency_per_sample_ms':        float,  # total_batch_latency_ms / batch_size
+    'inference/total_batch_energy_mj':        float,  # avg_power × latency_s
+    'inference/energy_per_sample_mj':         float,  # total_energy / batch_size
+    'inference/avg_power_during_inference_mw':float,  # mean of relevant power samples
+    'inference/batch_size':                   int,
+    'inference/num_power_samples':            int,    # how many samples fell in window
+}
+```
+
+## W&B metric names
+
+`Evaluation.eval_with_inference_measurement()` wraps the inference call for a named split and produces prefixed metrics that are logged directly to W&B. The prefix matches the `set_name` argument (`train`, `test`, or `validation`):
+
+```
+{set_name}/inference_latency_per_sample_ms
+{set_name}/inference_energy_per_sample_mj
+{set_name}/inference_avg_power_mw
+{set_name}/inference_total_latency_ms
+{set_name}/inference_total_energy_mj
+{set_name}/accuracy
+{set_name}/f1_score
+{set_name}/error
+```
+
+For example, after evaluating the test set:
+
+```
+test/inference_latency_per_sample_ms   → 0.0234
+test/inference_energy_per_sample_mj    → 0.0567
+test/inference_avg_power_mw            → 2423.45
+test/inference_total_latency_ms        → 234.0
+test/inference_total_energy_mj         → 567.0
+```
+
+## Usage example
+
+The `test_inference_measurement.py` script demonstrates the full measurement lifecycle without running a training loop:
+
+```python
+from tegrats_monitor import INA3221PowerMonitor, TegratsMonitor
+import time
+
+power_monitor = INA3221PowerMonitor()
+hw_monitor = TegratsMonitor(power_monitor=power_monitor, interval_ms=500)
+hw_monitor.start()
+
+# Allow the power history buffer to populate
+time.sleep(2)
+
+batch_size = 100
+
+# Start measurement
+hw_monitor.start_inference_measurement()
+
+# Run inference (replace with your actual model call)
+predictions = model.predict_one_pass(inputs, batch_size=batch_size)
+
+# Stop and retrieve metrics
+metrics = hw_monitor.stop_inference_measurement(batch_size)
+
+if metrics:
+    print(f"Latency per sample: {metrics['inference/latency_per_sample_ms']:.4f} ms")
+    print(f"Energy per sample:  {metrics['inference/energy_per_sample_mj']:.4f} mJ")
+    print(f"Avg power:          {metrics['inference/avg_power_during_inference_mw']:.2f} mW")
+    print(f"Power samples used: {metrics['inference/num_power_samples']}")
+
+hw_monitor.stop()
+```
+
+## Integration in Main.py
+
+When `hw_monitor` is not `None`, `Main.py` replaces the standard evaluation functions with `eval_with_inference_measurement()` for each data split:
+
+```python
+if hw_monitor:
+    train_metrics = Evaluation.eval_with_inference_measurement(
+        model, train_inputs_full, train_targets_full,
+        hw_monitor=hw_monitor, set_name='train'
+    )
+    wandb_run.log(train_metrics)
+else:
+    Evaluation.eval_train_set(model, inputs=train_inputs_full, targets=train_targets_full)
+```
+
+The same pattern applies to the test and validation splits.
+
+## Sampling rate considerations
+
+<Tabs>
+  <Tab title="Default (500 ms)">
+    With `--hw-interval-ms 500`, a 200 ms inference window will typically capture zero or one power sample. The fallback logic (nearest before/after) ensures a result is still returned, but precision is low.
+
+    Use this setting for long batch inference (>1 second) or when you only need approximate values.
+  </Tab>
+  <Tab title="Fast (100 ms)">
+    With `--hw-interval-ms 100`, a 200 ms window captures roughly two samples, giving a reasonable average. This is the minimum recommended interval.
+
+    ```bash
+    python Main.py --hw-interval-ms 100
+    ```
+  </Tab>
+  <Tab title="Slow single-sample inference">
+    If each sample takes less than the polling interval, `num_power_samples` will consistently be 0 and the fallback path will be used. Consider increasing batch size to extend the inference window, or reduce the interval.
+  </Tab>
+</Tabs>
+
+## Limitations
+
+<AccordionGroup>
+  <Accordion title="Sampling granularity">
+    If inference completes faster than the polling interval, only one or two boundary samples are used. The resulting energy figure is an approximation. Reduce `--hw-interval-ms` or increase batch size to improve accuracy.
+  </Accordion>
+
+  <Accordion title="Background power is included">
+    VDD_IN measures total module power — the OS, memory controller, CPU idle load, and any other running processes are included. There is no baseline subtraction. Measured energy values are always higher than inference-only energy.
+  </Accordion>
+
+  <Accordion title="Jetson Orin only">
+    `INA3221PowerMonitor` requires the `/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*` sysfs path, which exists only on Jetson Orin devices. On other hardware, the monitor falls back to the `VDD_IN` field in tegrastats output if available, or returns `None` if tegrastats itself is absent.
+  </Accordion>
+
+  <Accordion title="Async measurement trade-offs">
+    The asynchronous approach — power sampled in a background thread, inference timed independently — introduces a small temporal mismatch between the power readings and the actual inference window. This is a deliberate trade-off: the approach does not interfere with inference timing and requires no model modifications. For tightly synchronized measurements, a synchronous approach with `torch.cuda.Event` timing would be more precise but would add overhead.
+  </Accordion>
+</AccordionGroup>

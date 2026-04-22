@@ -1,0 +1,131 @@
+{
+  "projectType": "ai-ml",
+  "projectName": "EdgeFF",
+  "projectDescription": "A PyTorch implementation of the Forward-Forward algorithm for training neural networks without backpropagation, optimized for edge inference on NVIDIA Jetson devices with hardware energy and latency profiling.",
+  "theme": "aspen",
+  "primaryColor": "#2D7DD2",
+  "lightColor": "#5BA3F5",
+  "darkColor": "#1A5BA6",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/forward-forward-algorithm",
+              "concepts/label-embedding",
+              "concepts/early-exit-inference",
+              "concepts/goodness-function"
+            ]
+          },
+          {
+            "group": "Training Guide",
+            "pages": [
+              "training/overview",
+              "training/datasets",
+              "training/configuration",
+              "training/hyperparameter-sweeps"
+            ]
+          },
+          {
+            "group": "Evaluation & Analysis",
+            "pages": [
+              "evaluation/standard-evaluation",
+              "evaluation/early-exit-evaluation",
+              "evaluation/visualization"
+            ]
+          },
+          {
+            "group": "Edge Deployment",
+            "pages": [
+              "edge/jetson-setup",
+              "edge/hardware-monitoring",
+              "edge/energy-profiling",
+              "edge/tensorrt-inference"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "API Reference",
+        "groups": [
+          {
+            "group": "Model Classes",
+            "pages": [
+              "api/net",
+              "api/layer",
+              "api/softmax-layer"
+            ]
+          },
+          {
+            "group": "Training & Evaluation",
+            "pages": [
+              "api/training-functions",
+              "api/evaluation-functions",
+              "api/tools"
+            ]
+          },
+          {
+            "group": "Hardware Monitoring",
+            "pages": [
+              "api/tegrats-monitor",
+              "api/ina3221-power-monitor",
+              "api/inference-metrics"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Forward-Forward algorithm training without backpropagation",
+    "Support for MNIST, Fashion-MNIST, SVHN, and CIFAR10 datasets",
+    "Early-exit (light) inference with per-layer confidence thresholds",
+    "GPU-accelerated training with CUDA support",
+    "Hardware energy and latency profiling on NVIDIA Jetson edge devices",
+    "INA3221 power monitor integration for precise power measurement",
+    "Weights & Biases integration for experiment tracking and hyperparameter sweeps",
+    "TensorRT inference support for optimized edge deployment",
+    "Two-phase training: representation layers + softmax classification heads"
+  ],
+  "publicApiSurface": [
+    "Net(dims, device, onehot_max_value, is_color)",
+    "Net.train(x_pos, x_neg)",
+    "Net.train_softmax_layer(x_neutral, y, batch_size, dims)",
+    "Net.predict_one_pass(x, batch_size)",
+    "Net.light_predict_one_sample(x, confidence_mean_vec, confidence_std_vec)",
+    "Net.light_predict_analysis(x, num_layers)",
+    "Layer(in_features, out_features)",
+    "Layer.forward(x)",
+    "Layer.train(x_pos, x_neg)",
+    "SoftmaxLayer(in_features, out_features)",
+    "SoftmaxLayer.forward(x)",
+    "SoftmaxLayer.train(x, y)",
+    "TegratsMonitor(power_monitor, interval_ms, wandb_run)",
+    "TegratsMonitor.start()",
+    "TegratsMonitor.stop()",
+    "TegratsMonitor.start_inference_measurement()",
+    "TegratsMonitor.stop_inference_measurement(batch_size)",
+    "INA3221PowerMonitor()",
+    "INA3221PowerMonitor.get_power_metrics()",
+    "InferenceMetrics.calculate_metrics(batch_size)",
+    "eval_train_set(model, inputs, targets)",
+    "eval_test_set(model, inputs, targets)",
+    "eval_val_set(model, inputs, targets)",
+    "eval_val_set_light(model, inputs, targets, confidence_mean_vec, confidence_std_vec)",
+    "eval_with_inference_measurement(model, inputs, targets, hw_monitor, set_name)",
+    "analysis_val_set(model, inputs, targets)",
+    "overlay_y_on_x(x, y, max_value, is_color)",
+    "overlay_on_x_neutral(x, is_color)"
+  ]
+}

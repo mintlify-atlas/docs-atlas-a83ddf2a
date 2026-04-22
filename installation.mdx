@@ -1,0 +1,182 @@
+---
+title: "Install and configure EdgeFF"
+description: "Step-by-step instructions for installing EdgeFF on standard hardware or NVIDIA Jetson devices, including W&B setup and optional TensorRT support."
+---
+
+EdgeFF has a small set of Python dependencies and no compiled extensions beyond PyTorch itself, so installation is straightforward on any platform with Python 3.13 or later. This page covers standard desktop/server installs and Jetson-specific setup, environment configuration, and how to verify that your GPU environment is ready.
+
+## Requirements
+
+| Requirement | Version |
+|-------------|---------|
+| Python | >= 3.13 |
+| PyTorch | Latest stable |
+| torchvision | Latest stable (matches PyTorch) |
+| wandb | Latest stable |
+| matplotlib | Latest stable |
+| pandas | >= 3.0.0 |
+| scikit-learn | Latest stable |
+| python-dotenv | Latest stable |
+| pyyaml | Latest stable |
+
+For Jetson hardware monitoring (optional):
+
+| Requirement | Notes |
+|-------------|-------|
+| `tegrastats` | Pre-installed on JetPack; must be in `PATH` |
+| INA3221 sysfs interface | Available on Jetson Xavier/Orin boards |
+
+## Installation
+
+<Tabs>
+  <Tab title="Standard (desktop/server)">
+    Clone the repository and install dependencies using pip or uv:
+
+    <CodeGroup>
+
+    ```bash pip
+    git clone https://github.com/aliphys/EdgeFF.git
+    cd EdgeFF
+    pip install torch torchvision wandb matplotlib pandas scikit-learn python-dotenv pyyaml
+    ```
+
+    ```bash uv
+    git clone https://github.com/aliphys/EdgeFF.git
+    cd EdgeFF
+    uv sync
+    ```
+
+    </CodeGroup>
+
+    `uv sync` reads `pyproject.toml` and installs the exact dependency set declared there, including the `pandas >= 3.0.0` constraint.
+  </Tab>
+  <Tab title="NVIDIA Jetson">
+    On Jetson devices running JetPack, install the JetPack-compatible PyTorch wheel first, then add the remaining dependencies:
+
+    ```bash
+    # Install the JetPack-matched PyTorch wheel (adjust URL for your JetPack version)
+    pip install --extra-index-url https://developer.download.nvidia.com/compute/redist/jp/v60 \
+        torch torchvision
+
+    # Clone and install the rest
+    git clone https://github.com/aliphys/EdgeFF.git
+    cd EdgeFF
+    pip install wandb matplotlib pandas scikit-learn python-dotenv pyyaml
+    ```
+
+    <Warning>
+      Do not use a standard PyPI PyTorch wheel on Jetson — it will not use the Jetson GPU. Always use the NVIDIA-supplied wheel that matches your JetPack version.
+    </Warning>
+
+    Verify that `tegrastats` is available:
+
+    ```bash
+    which tegrastats
+    # Expected: /usr/bin/tegrastats
+    ```
+
+    If `tegrastats` is missing, reinstall or repair your JetPack installation.
+  </Tab>
+</Tabs>
+
+## Environment setup
+
+EdgeFF reads your Weights & Biases API key from a `.env` file in the project root. Copy the example and fill in your key:
+
+```bash
+cp .env.example .env
+```
+
+Edit `.env`:
+
+```bash .env
+# Get your API key from: https://wandb.ai/authorize
+WANDB_API_KEY=your-api-key-here
+```
+
+`Main.py` resolves the `.env` path relative to the project root and loads it with `python-dotenv` before calling `wandb.init`. If the file is absent, a warning is printed and W&B falls back to prompting for manual authentication or reading `WANDB_API_KEY` from the shell environment.
+
+<Note>
+  Never commit `.env` to version control. The repository's `.gitignore` excludes it by default.
+</Note>
+
+## Verify the installation
+
+Run the GPU setup verification script from the implementation directory:
+
+```bash
+cd exploratory/Refractoring_gpu
+python test_gpu_setup.py
+```
+
+A successful run prints your CUDA device name, total memory, and confirms that PyTorch can allocate a test tensor on the GPU:
+
+```text
+CUDA available: True
+CUDA device: NVIDIA Orin NX
+CUDA memory: 15.63 GB
+Tensor device test: passed
+```
+
+On CPU-only machines the script confirms that CUDA is unavailable and that the fallback device is `cpu`.
+
+## Optional: Jetson tegrastats check
+
+Before your first Jetson training run, confirm that hardware monitoring will activate:
+
+```bash
+python -c "import subprocess; r = subprocess.run(['which', 'tegrastats'], capture_output=True); print('tegrastats found' if r.returncode == 0 else 'tegrastats not found')"
+```
+
+If `tegrastats` is found, `Main.py` will start `TegratsMonitor` automatically when `--enable-hw-monitor` is `true` (the default). Power draw (mW), per-sample latency (ms), and energy (mJ) are then logged to W&B alongside accuracy.
+
+## Troubleshooting
+
+<AccordionGroup>
+  <Accordion title="ImportError: No module named 'torch'">
+    PyTorch is not installed or the wrong Python environment is active. Verify your environment:
+
+    ```bash
+    python --version       # must be >= 3.13
+    pip show torch         # should print version info
+    ```
+
+    If using a virtual environment, make sure it is activated before running any EdgeFF scripts.
+  </Accordion>
+
+  <Accordion title="WANDB_API_KEY not set warning">
+    `Main.py` checks for the key after loading `.env`. If you see the warning:
+
+    1. Confirm `.env` exists in the **project root** (`EdgeFF/`), not inside `exploratory/`.
+    2. Check that `WANDB_API_KEY` is spelled correctly with no extra spaces.
+    3. As a fallback, export the key directly: `export WANDB_API_KEY=your-key-here`.
+  </Accordion>
+
+  <Accordion title="WARNING: First layer dimension doesn't match dataset">
+    EdgeFF expects `--layers` to begin with `784` for grayscale datasets (MNIST, FMNIST) and `3072` for colour datasets (SVHN, CIFAR10). If the first dimension does not match, `Main.py` auto-corrects it and prints the updated layer list. To suppress the warning, update your `--layers` argument:
+
+    ```bash
+    # Correct for CIFAR10
+    python Main.py --layers "3072,500,500,10" --dataset CIFAR10
+    ```
+  </Accordion>
+
+  <Accordion title="tegrats_monitor import failed on Jetson">
+    This error appears when `tegrats_monitor.py` cannot import its dependencies. Check that you are running the script from the correct directory:
+
+    ```bash
+    cd exploratory/Refractoring_gpu
+    python Main.py ...
+    ```
+
+    If the import still fails, confirm that `tegrats_monitor.py` is present in the same directory as `Main.py`.
+  </Accordion>
+
+  <Accordion title="CUDA out of memory">
+    Reduce the batch size with `--train-batch-size` and `--test-batch-size`. The defaults (256 and 512 respectively) are tuned for GPUs with at least 4 GB of VRAM. On Jetson devices with shared memory, start with smaller values:
+
+    ```bash
+    python Main.py --train-batch-size 64 --test-batch-size 128 --layers "784,200,200,10" --dataset MNIST
+    ```
+  </Accordion>
+</AccordionGroup>

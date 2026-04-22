@@ -1,0 +1,324 @@
+---
+title: "Hyperparameter sweeps with Weights & Biases"
+description: "Run automated hyperparameter search across datasets, network widths, and seeds using W&B sweep agents and EdgeFF's preconfigured sweep YAML configurations."
+---
+
+EdgeFF ships with a W&B sweep configuration that runs a full grid search across all four supported datasets, seven network widths, two device modes, and three random seeds — 168 runs in total. Sweeps are launched by `run_sweep.py`, which registers the sweep with W&B and optionally starts a local agent. You can run multiple agents in parallel across machines to finish large sweeps faster.
+
+## Sweep configuration
+
+The default sweep is defined in `sweep_config.yaml`. It uses W&B's `grid` method, which exhaustively evaluates every combination of the listed parameter values.
+
+```yaml sweep_config.yaml
+program: Main.py
+command:
+  - ${env}
+  - python
+  - ${program}
+  - ${args}
+
+method: grid
+
+metric:
+  name: final/test_accuracy
+  goal: maximize
+
+parameters:
+  dataset:
+    values:
+      - MNIST
+      - FMNIST
+      - SVHN
+      - CIFAR10
+
+  layers:
+    values:
+      - "784,100,10"
+      - "784,500,10"
+      - "784,1000,10"
+      - "784,2000,10"
+      - "784,3000,10"
+      - "784,4000,10"
+      - "784,5000,10"
+
+  no-cuda:
+    values:
+      - true
+      - false
+
+  seed:
+    values:
+      - 42
+      - 123
+      - 456
+
+  rep-epochs:
+    value: 20
+
+  softmax-epochs:
+    value: 20
+
+  train-batch-size:
+    value: 512
+```
+
+<Note>
+  The `layers` values all specify a 784-dimensional input. For SVHN and CIFAR10 runs, `Main.py` automatically corrects the input dimension to `3072` at startup — you do not need separate YAML entries for color datasets.
+</Note>
+
+### Sweep parameters explained
+
+<AccordionGroup>
+  <Accordion title="method: grid">
+    Every combination of parameter values is run exactly once. With 4 datasets × 7 widths × 2 device modes × 3 seeds the grid contains **168 runs**. Use `random` or `bayes` instead of `grid` when the parameter space is too large for exhaustive search.
+
+    ```yaml
+    method: grid    # exhaustive — all combinations
+    method: random  # random sampling — use with --count
+    method: bayes   # Bayesian optimisation — efficient for continuous params
+    ```
+  </Accordion>
+
+  <Accordion title="metric: final/test_accuracy">
+    The sweep optimises for `final/test_accuracy`, which is logged by `Main.py` at the end of every run:
+
+    ```python
+    final_metrics = {
+        'final/train_accuracy_sample': quick_accuracy(model, train_inputs_full[:args.final_train_sample], ...),
+        'final/val_accuracy_sample':   quick_accuracy(model, val_inputs_full[:args.final_val_sample], ...),
+        'final/test_accuracy':         quick_accuracy(model, test_inputs_full, ...),
+    }
+    wandb_run.log(final_metrics)
+    ```
+
+    `final/test_accuracy` is the only metric computed over the **full** test set, making it the most reliable signal for comparing configurations.
+  </Accordion>
+
+  <Accordion title="Fixed parameters (rep-epochs, softmax-epochs, train-batch-size)">
+    Parameters with a single `value` (not `values`) are fixed across all runs. The default sweep fixes both epoch counts at `20` and the training batch size at `512`. To include these in the search, convert them to lists:
+
+    ```yaml
+    rep-epochs:
+      values:
+        - 10
+        - 20
+        - 40
+    ```
+  </Accordion>
+</AccordionGroup>
+
+## Running a sweep
+
+<Steps>
+  <Step title="Set your W&B API key">
+    Create a `.env` file at the EdgeFF project root (three directories above `Main.py`) containing your W&B API key. `Main.py` loads it automatically via `python-dotenv`.
+
+    ```bash
+    echo "WANDB_API_KEY=your_key_here" > .env
+    ```
+
+    Alternatively, export it directly in your shell:
+
+    ```bash
+    export WANDB_API_KEY=your_key_here
+    ```
+  </Step>
+
+  <Step title="Register the sweep with W&B">
+    Run `run_sweep.py` to create the sweep and get its ID. By default it reads `sweep_width_config.yaml`; pass `--config` to use a different file.
+
+    ```bash
+    python run_sweep.py --config sweep_config.yaml --project edgeff-network-width
+    ```
+
+    Output:
+
+    ```
+    Loaded sweep configuration from: sweep_config.yaml
+    Method: grid
+    Parameters: ['dataset', 'layers', 'no-cuda', 'seed', 'rep-epochs', 'softmax-epochs', 'train-batch-size']
+
+    ============================================================
+    Sweep created successfully!
+    Sweep ID: abc123xyz
+    ============================================================
+    ```
+  </Step>
+
+  <Step title="Start a sweep agent">
+    Pass `--run-agent` to start an agent immediately after creating the sweep, or use the printed sweep ID to start agents manually.
+
+    <Tabs>
+      <Tab title="Auto-start agent">
+        ```bash
+        python run_sweep.py \
+          --config sweep_config.yaml \
+          --project edgeff-network-width \
+          --run-agent
+        ```
+      </Tab>
+      <Tab title="Manual agent">
+        ```bash
+        # After the sweep is registered:
+        wandb agent abc123xyz
+        ```
+      </Tab>
+    </Tabs>
+  </Step>
+
+  <Step title="Run parallel agents">
+    Start multiple agents across terminals or machines to process sweep runs in parallel. Each agent picks up the next unclaimed run from the W&B queue.
+
+    ```bash
+    # Terminal 1
+    wandb agent abc123xyz
+
+    # Terminal 2
+    wandb agent abc123xyz
+
+    # Terminal 3
+    wandb agent abc123xyz
+    ```
+
+    <Tip>
+      On a single multi-GPU machine, run one agent per GPU and set `CUDA_VISIBLE_DEVICES` per terminal to prevent agents from competing for the same device.
+    </Tip>
+  </Step>
+
+  <Step title="Limit total runs (optional)">
+    Pass `--count N` to `run_sweep.py` to cap the number of runs a single agent executes. Useful for testing or for `random` and `bayes` methods where the search space is unbounded.
+
+    ```bash
+    python run_sweep.py \
+      --config sweep_config.yaml \
+      --project edgeff-network-width \
+      --run-agent \
+      --count 10
+    ```
+  </Step>
+</Steps>
+
+## run_sweep.py reference
+
+```python run_sweep.py
+import wandb, yaml, argparse, os
+from pathlib import Path
+
+def main():
+    parser = argparse.ArgumentParser(description='Launch W&B sweep for FF-Network Width')
+    parser.add_argument('--config',     type=str, default='sweep_width_config.yaml')
+    parser.add_argument('--project',    type=str, default='edgeff-network-width')
+    parser.add_argument('--entity',     type=str, default=None)
+    parser.add_argument('--run-agent',  action='store_true')
+    parser.add_argument('--count',      type=int, default=None)
+    args = parser.parse_args()
+
+    config_path = Path(__file__).parent / args.config
+    with open(config_path) as f:
+        sweep_config = yaml.safe_load(f)
+
+    sweep_id = wandb.sweep(sweep=sweep_config, project=args.project)
+
+    if args.run_agent:
+        os.environ['WANDB_AGENT_MAX_INITIAL_FAILURES'] = '1000'
+        wandb.agent(sweep_id, project=args.project, count=args.count)
+```
+
+<Note>
+  `WANDB_AGENT_MAX_INITIAL_FAILURES` is set to `1000` to prevent agents from shutting down due to transient network errors at the start of a run. This is particularly useful on edge devices with unreliable connectivity.
+</Note>
+
+## Customising the sweep
+
+### Switching to random or Bayesian search
+
+Change `method` in `sweep_config.yaml` and convert fixed `value` entries to ranges:
+
+<Tabs>
+  <Tab title="Random search">
+    ```yaml
+    method: random
+
+    parameters:
+      layers:
+        values:
+          - "784,100,10"
+          - "784,500,10"
+          - "784,1000,10"
+          - "784,2000,10"
+          - "784,5000,10"
+      rep-epochs:
+        values: [10, 20, 40]
+      seed:
+        values: [42, 123, 456]
+    ```
+
+    Then limit with `--count` to control total runs:
+
+    ```bash
+    python run_sweep.py --config sweep_config.yaml --run-agent --count 30
+    ```
+  </Tab>
+  <Tab title="Bayesian search">
+    ```yaml
+    method: bayes
+
+    metric:
+      name: final/test_accuracy
+      goal: maximize
+
+    parameters:
+      layers:
+        values:
+          - "784,100,10"
+          - "784,1000,10"
+          - "784,5000,10"
+      rep-epochs:
+        distribution: int_uniform
+        min: 5
+        max: 50
+      train-batch-size:
+        values: [128, 256, 512]
+    ```
+  </Tab>
+</Tabs>
+
+### Targeting a W&B entity
+
+Pass `--entity` to `run_sweep.py` to register the sweep under a team account:
+
+```bash
+python run_sweep.py \
+  --config sweep_config.yaml \
+  --project edgeff-network-width \
+  --entity my-team \
+  --run-agent
+```
+
+### Per-run W&B naming
+
+When `Main.py` detects it is running inside a sweep (`wandb_run.sweep_id` is set), it names each run automatically based on the hidden layer width and seed:
+
+```python
+width = layers[1] if len(layers) > 1 else 0
+wandb_run.name = f"FF-Width-{width}-Seed-{args.seed}"
+```
+
+This produces names like `FF-Width-500-Seed-42` in the W&B dashboard, making it easy to filter and compare runs by architecture.
+
+## Continue reading
+
+<CardGroup cols={2}>
+  <Card title="Configuration" icon="sliders" href="/training/configuration">
+    Full CLI argument reference — understand every parameter the sweep can control.
+  </Card>
+  <Card title="Datasets" icon="database" href="/training/datasets">
+    Input dimensions and normalization details for MNIST, FMNIST, SVHN, and CIFAR10.
+  </Card>
+  <Card title="Evaluation" icon="chart-bar" href="/evaluation/standard-evaluation">
+    Evaluate individual models on train, validation, and test splits after a sweep completes.
+  </Card>
+  <Card title="Training overview" icon="graduation-cap" href="/training/overview">
+    Understand the two-phase training pipeline that each sweep run executes.
+  </Card>
+</CardGroup>

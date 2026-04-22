@@ -1,0 +1,156 @@
+---
+title: "Training utility functions"
+description: "API reference for overlay_y_on_x and overlay_on_x_neutral — EdgeFF's label embedding functions that create positive, negative, and neutral samples for FF training."
+---
+
+The Forward-Forward algorithm requires three distinct input types during training: **positive** samples (input paired with the correct label), **negative** samples (input paired with an incorrect label), and **neutral** samples (input with no label, used for softmax training and inference). The two functions on this page embed label information directly into the input tensor by overwriting the first 10 pixels, keeping everything in a single forward pass with no backpropagation between layers.
+
+---
+
+## `overlay_y_on_x`
+
+Embeds a one-hot label into the first 10 pixels of a flattened input tensor. Call this before passing data to `Net.train()` to create both positive samples (correct label) and negative samples (incorrect label).
+
+For grayscale images the first 10 values of the flat vector are overwritten. For RGB images the operation is applied independently to the first 10 pixels of each color channel so that label information is present in all three channels.
+
+```python Train.py
+def overlay_y_on_x(x, y, max_value=10.0, is_color=False):
+    x_ = x.clone()
+
+    if is_color:
+        pixels_per_channel = x_.shape[1] // 3  # 1024 for 32×32 images
+
+        # Red channel (pixels 0-9)
+        x_[:, :10] *= 0.0
+        x_[range(x.shape[0]), y] = max_value
+
+        # Green channel (pixels 1024-1033)
+        x_[:, pixels_per_channel:pixels_per_channel+10] *= 0.0
+        x_[range(x.shape[0]), pixels_per_channel + y] = max_value
+
+        # Blue channel (pixels 2048-2057)
+        x_[:, 2*pixels_per_channel:2*pixels_per_channel+10] *= 0.0
+        x_[range(x.shape[0]), 2*pixels_per_channel + y] = max_value
+    else:
+        x_[:, :10] *= 0.0
+        x_[range(x.shape[0]), y] = max_value
+
+    return x_
+```
+
+### Parameters
+
+<ParamField path="x" type="torch.Tensor" required>
+  Flattened input tensor of shape `(N, D)` where `N` is batch size and `D` is the number of features (784 for MNIST/Fashion-MNIST, 3072 for CIFAR-10/SVHN).
+</ParamField>
+
+<ParamField path="y" type="torch.Tensor" required>
+  Integer label tensor of shape `(N,)` with class indices in the range `[0, 9]`.
+</ParamField>
+
+<ParamField path="max_value" type="float" default="10.0">
+  The value written at the position of the one-hot label. Higher values make the label signal more dominant relative to the image content.
+</ParamField>
+
+<ParamField path="is_color" type="bool" default="False">
+  Set to `True` for RGB datasets (CIFAR-10, SVHN). The embedding is then replicated across all three color channels. Set to `False` for grayscale datasets (MNIST, Fashion-MNIST).
+</ParamField>
+
+### Return value
+
+<ResponseField name="x_" type="torch.Tensor">
+  A cloned copy of `x` with the label embedded in the first 10 positions. The original tensor `x` is not modified. Shape is identical to the input: `(N, D)`.
+</ResponseField>
+
+### Usage in the training loop
+
+During `build_model`, both a positive and a negative version of each sample must be prepared before the representation layers are trained. The negative label is a different class index — in practice a randomly shifted or wrong label:
+
+```python Train.py
+# Positive samples: correct label embedded
+x_pos = overlay_y_on_x(x, y_correct, max_value=10.0, is_color=False)
+
+# Negative samples: wrong label embedded
+x_neg = overlay_y_on_x(x, y_wrong, max_value=10.0, is_color=False)
+
+# Train representation layers with contrastive pairs
+model.train(x_pos, x_neg)
+```
+
+<Note>
+  `overlay_y_on_x` returns a **clone** of `x`, so calling it twice with different labels on the same batch is safe and produces two independent tensors.
+</Note>
+
+---
+
+## `overlay_on_x_neutral`
+
+Replaces the label region of a flattened input tensor with a uniform value of `0.1`. This neutral embedding signals to the network that no specific label is being asserted, which is used both during **softmax layer training** and during **inference**.
+
+```python Train.py
+def overlay_on_x_neutral(x, is_color=False):
+    x_ = x.clone()
+
+    if is_color:
+        pixels_per_channel = x_.shape[1] // 3
+
+        x_[:, :10] *= 0.0
+        x_[:, :10] = 0.1
+
+        x_[:, pixels_per_channel:pixels_per_channel+10] *= 0.0
+        x_[:, pixels_per_channel:pixels_per_channel+10] = 0.1
+
+        x_[:, 2*pixels_per_channel:2*pixels_per_channel+10] *= 0.0
+        x_[:, 2*pixels_per_channel:2*pixels_per_channel+10] = 0.1
+    else:
+        x_[:, :10] *= 0.0
+        x_[:, :10] = 0.1
+
+    return x_
+```
+
+### Parameters
+
+<ParamField path="x" type="torch.Tensor" required>
+  Flattened input tensor of shape `(N, D)`. See `overlay_y_on_x` for shape details.
+</ParamField>
+
+<ParamField path="is_color" type="bool" default="False">
+  Set to `True` for RGB datasets so the neutral value is written to the first 10 pixels of each channel. Set to `False` for grayscale datasets.
+</ParamField>
+
+### Return value
+
+<ResponseField name="x_" type="torch.Tensor">
+  A cloned copy of `x` with the first 10 label positions set to `0.1`. Shape is identical to the input: `(N, D)`.
+</ResponseField>
+
+### Usage in the training loop
+
+The neutral embedding is applied in two places inside `build_model`: once to prepare `x_neutral` for softmax training, and once automatically inside `Net.predict_one_pass` and `Net.light_predict_one_sample` at inference time.
+
+```python Train.py
+# Phase 2: train softmax layers using neutral-labelled inputs
+for epoch in tqdm(range(num_epochs), desc="Train softmax layers"):
+    for i in range(num_batches):
+        x_neutral_, targets_ = x_neutral[chunk_indices[i]], targets[chunk_indices[i]]
+        model.train_softmax_layer(x_neutral_, targets_, softmax_batch_size, dims)
+```
+
+`Net.predict_one_pass` calls `overlay_on_x_neutral` internally, so you do not need to pre-process inputs before calling it:
+
+```python Train.py
+def predict_one_pass(self, x, batch_size):
+    h = overlay_on_x_neutral(x, self.is_color)  # applied internally
+    for i, (layer, softmax_layer) in enumerate(zip(self.layers, self.softmax_layers)):
+        h = layer(h)
+        ...
+```
+
+<Tip>
+  You only need to call `overlay_on_x_neutral` explicitly when preparing `x_neutral` ahead of time for softmax training. During inference, `Net.predict_one_pass` and `Net.light_predict_one_sample` handle the neutral embedding automatically.
+</Tip>
+
+<Warning>
+  Both functions zero out the label region with `*= 0.0` before writing the new values. If you pass a tensor that was already embedded with a label, the previous label is fully erased.
+</Warning>

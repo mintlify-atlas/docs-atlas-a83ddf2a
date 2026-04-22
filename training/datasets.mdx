@@ -1,0 +1,169 @@
+---
+title: "Supported datasets: MNIST, FMNIST, SVHN, CIFAR10"
+description: "Configure EdgeFF to train on MNIST, Fashion-MNIST, SVHN, or CIFAR10 datasets. Covers input dimensions, data loading, normalization, and train/val/test splits."
+---
+
+EdgeFF supports four image classification datasets out of the box. Two are grayscale (MNIST, Fashion-MNIST) with a flattened input dimension of 784, and two are RGB (SVHN, CIFAR10) with a flattened input dimension of 3072. All datasets are downloaded automatically to `./data/` on first use via `torchvision`. The correct input dimension for the first layer of the network is enforced automatically — if the `--layers` argument specifies the wrong input size, `Main.py` adjusts it at startup.
+
+## Dataset reference
+
+| Dataset | Input dim | Color | Mean | Std | Description |
+|---------|-----------|-------|------|-----|-------------|
+| `MNIST` | 784 | No | `(0.1307,)` | `(0.3081,)` | Handwritten digits, 10 classes |
+| `FMNIST` | 784 | No | `(0.2860,)` | `(0.3530,)` | Fashion items (T-shirts, shoes, bags), 10 classes |
+| `SVHN` | 3072 | Yes | `(0.4377, 0.4438, 0.4728)` | `(0.1980, 0.2010, 0.1970)` | Street View House Numbers, real-world digits |
+| `CIFAR10` | 3072 | Yes | `(0.4914, 0.4822, 0.4465)` | `(0.2470, 0.2435, 0.2616)` | Natural images, 10 object categories (hardest) |
+
+## Selecting a dataset
+
+Pass the `--dataset` argument to `Main.py` with one of the four supported identifiers:
+
+```bash
+python Main.py --dataset MNIST       # default
+python Main.py --dataset FMNIST
+python Main.py --dataset SVHN   --layers "3072,500,10"
+python Main.py --dataset CIFAR10 --layers "3072,500,10"
+```
+
+<Tip>
+  For SVHN and CIFAR10, set the first element of `--layers` to `3072`. If you forget, `Main.py` will print a warning and auto-correct the input dimension before training starts.
+</Tip>
+
+## Data loading and transform pipeline
+
+All datasets share the same transform structure: normalise, then flatten to a 1-D vector. The `dataset_loaders()` function in `Main.py` handles download, split, and `DataLoader` construction.
+
+<Tabs>
+  <Tab title="MNIST">
+    ```python
+    transform = Compose([
+        ToTensor(),
+        Normalize((0.1307,), (0.3081,)),
+        Lambda(lambda x: torch.flatten(x))
+    ])
+    full_train = MNIST('./data/', train=True, download=True, transform=transform)
+    test_ds    = MNIST('./data/', train=False, download=True, transform=transform)
+    onehot_max_value = 10.0
+    is_color = False
+    ```
+  </Tab>
+  <Tab title="FMNIST">
+    ```python
+    transform = Compose([
+        ToTensor(),
+        Normalize((0.2860,), (0.3530,)),  # Fashion-MNIST stats
+        Lambda(lambda x: torch.flatten(x))
+    ])
+    full_train = FashionMNIST('./data/', train=True, download=True, transform=transform)
+    test_ds    = FashionMNIST('./data/', train=False, download=True, transform=transform)
+    onehot_max_value = 10.0
+    is_color = False
+    ```
+  </Tab>
+  <Tab title="SVHN">
+    ```python
+    transform = Compose([
+        ToTensor(),
+        Normalize((0.4377, 0.4438, 0.4728), (0.1980, 0.2010, 0.1970)),  # SVHN stats
+        Lambda(lambda x: torch.flatten(x))
+    ])
+    full_train = SVHN('./data/', split='train', download=True, transform=transform)
+    test_ds    = SVHN('./data/', split='test',  download=True, transform=transform)
+    onehot_max_value = 10.0
+    is_color = True
+    ```
+  </Tab>
+  <Tab title="CIFAR10">
+    ```python
+    transform = Compose([
+        ToTensor(),
+        Normalize((0.4914, 0.4822, 0.4465), (0.2470, 0.2435, 0.2616)),  # CIFAR10 stats
+        Lambda(lambda x: torch.flatten(x))
+    ])
+    full_train = CIFAR10('./data/', train=True, download=True, transform=transform)
+    test_ds    = CIFAR10('./data/', train=False, download=True, transform=transform)
+    onehot_max_value = 10.0
+    is_color = True
+    ```
+  </Tab>
+</Tabs>
+
+`onehot_max_value` is set to `10.0` for all datasets. This is the value written into the label pixel during `overlay_y_on_x()`, chosen to produce a strong signal relative to the normalized pixel range.
+
+## Train/val/test splits
+
+The full training set is split into a training subset and a validation subset using `torch.utils.data.random_split`. The test set comes from the official held-out split provided by each dataset.
+
+```python
+train_size = len(full_train) - val_size
+train_ds, val_ds = random_split(
+    full_train,
+    [train_size, val_size],
+    generator=torch.Generator().manual_seed(seed)
+)
+```
+
+| Split | Size | Source |
+|-------|------|--------|
+| Train | `len(full_train) - val_size` | Subset of `train=True` data |
+| Validation | `--val-size` (default: 10000) | Held out from `train=True` data |
+| Test | Dataset-defined | Official `train=False` / `split='test'` split |
+
+<Note>
+  The random split uses `--seed` for reproducibility. The same seed is also applied to Python's `random`, NumPy, and PyTorch before data loading.
+</Note>
+
+## Mini-batch configuration
+
+Three `DataLoader` objects are created — one per split. Training data is shuffled; validation and test data are not.
+
+```python
+train_loader = DataLoader(train_ds, batch_size=train_batch_size, shuffle=True)
+val_loader   = DataLoader(val_ds,   batch_size=test_batch_size,  shuffle=False)
+test_loader  = DataLoader(test_ds,  batch_size=test_batch_size,  shuffle=False)
+```
+
+Control batch sizes with:
+
+| Argument | Default | Applies to |
+|----------|---------|------------|
+| `--train-batch-size` | `256` | `train_loader` |
+| `--test-batch-size` | `512` | `val_loader`, `test_loader` |
+
+<Tip>
+  If you run out of GPU memory on SVHN or CIFAR10, reduce `--train-batch-size` to `128`. The 3072-dimensional inputs are four times larger than MNIST and can saturate memory at the default batch size with wide hidden layers.
+</Tip>
+
+## Color images and label embedding
+
+For RGB datasets (`SVHN`, `CIFAR10`), the flattened tensor layout is:
+
+```
+[R channel: 1024 pixels][G channel: 1024 pixels][B channel: 1024 pixels]
+```
+
+Label embedding (`overlay_y_on_x`) writes the one-hot encoding into the **first 10 pixels of each channel** rather than just the first 10 pixels of the flat vector. This ensures the label signal is visible across all color channels and not diluted by the larger input size:
+
+```python
+if is_color:
+    pixels_per_channel = x_.shape[1] // 3  # 1024 for 32×32 images
+    # Red channel (pixels 0–9)
+    x_[:, :10] *= 0.0
+    x_[range(x.shape[0]), y] = max_value
+    # Green channel (pixels 1024–1033)
+    x_[:, pixels_per_channel:pixels_per_channel+10] *= 0.0
+    x_[range(x.shape[0]), pixels_per_channel + y] = max_value
+    # Blue channel (pixels 2048–2057)
+    x_[:, 2*pixels_per_channel:2*pixels_per_channel+10] *= 0.0
+    x_[range(x.shape[0]), 2*pixels_per_channel + y] = max_value
+```
+
+The `is_color` flag is returned by `dataset_loaders()` and stored on the `Net` object so the same embedding logic is applied consistently during training and inference.
+
+## Data directory
+
+All datasets are downloaded automatically to `./data/` (relative to the working directory when you run `Main.py`). No manual download steps are required. The `torchvision` dataset classes handle caching and only re-download if the files are missing.
+
+<Note>
+  SVHN downloads from Stanford's servers and can be slow on the first run (~450 MB for the training split). CIFAR10 is approximately 170 MB. MNIST and FMNIST are both under 30 MB.
+</Note>

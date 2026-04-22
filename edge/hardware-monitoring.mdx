@@ -1,0 +1,223 @@
+---
+title: "Monitor hardware metrics during training"
+description: "Use TegratsMonitor to stream GPU%, CPU%, RAM, temperature, and INA3221 power readings from NVIDIA Jetson devices to Weights & Biases during training."
+---
+
+EdgeFF ships a hardware monitoring subsystem in `tegrats_monitor.py` that runs in a background thread alongside training and inference. It pulls data from two sources — NVIDIA's `tegrastats` command-line tool and the INA3221 power sensor's sysfs interface — and streams every reading directly to Weights & Biases. No changes to model or training code are required; monitoring integrates through the `--enable-hw-monitor` flag in `Main.py`.
+
+## Architecture overview
+
+```
+Main.py (training loop)
+    │
+    ├── INA3221PowerMonitor        ← reads /sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*
+    │       channels: VDD_IN, VDD_CPU_GPU_CV, VDD_SOC
+    │
+    └── TegratsMonitor (daemon thread)
+            │
+            ├── subprocess: tegrastats --interval <ms>
+            │       parses: RAM, GR3D_FREQ, CPU[], temperature, VDD_IN
+            │
+            ├── INA3221PowerMonitor.get_power_metrics()   (per sample)
+            ├── torch.cuda.memory_allocated()             (per sample)
+            ├── psutil.virtual_memory()                   (per sample)
+            │
+            ├── wandb.log(metrics)                        (every sample)
+            └── power_history[]                           (rolling buffer, last 1000)
+```
+
+## Classes
+
+### `INA3221PowerMonitor`
+
+Reads voltage and current from three INA3221 channels over the kernel hwmon sysfs interface. Power is derived as `(voltage_mV × current_mA) / 1000`.
+
+| Channel | Name | Measures |
+|---|---|---|
+| 1 | `VDD_IN` | Total module power |
+| 2 | `VDD_CPU_GPU_CV` | CPU, GPU, and CV cores (DLA, PVA) |
+| 3 | `VDD_SOC` | SoC core — memory subsystem, nvdec, nvenc, vi, vic, isp |
+
+```python
+from tegrats_monitor import INA3221PowerMonitor
+
+power_monitor = INA3221PowerMonitor()
+# Prints: Found INA3221 power monitor at: /sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon0
+
+metrics = power_monitor.get_power_metrics()
+# Returns:
+# {
+#   'VDD_IN_power_mw': 3456.0,
+#   'VDD_IN_voltage_mv': 5023.0,
+#   'VDD_IN_current_ma': 688.0,
+#   'VDD_CPU_GPU_CV_power_mw': 1234.0,
+#   ...
+# }
+```
+
+The constructor searches for the hwmon path with `glob.glob("/sys/bus/i2c/drivers/ina3221/1-0040/hwmon/hwmon*")`. If nothing is found (not a Jetson Orin device), `hwmon_path` is set to `None` and all methods return empty dicts or `None`.
+
+### `TegratsMonitor`
+
+Spawns `tegrastats --interval <ms>` as a subprocess and parses each output line in a background daemon thread. Every parsed sample is logged to W&B immediately via `wandb.log()`.
+
+```python
+from tegrats_monitor import INA3221PowerMonitor, TegratsMonitor
+
+power_monitor = INA3221PowerMonitor()
+monitor = TegratsMonitor(
+    power_monitor=power_monitor,
+    interval_ms=500,         # tegrastats polling interval in ms
+    wandb_run=None           # pass wandb run object or leave None (uses global wandb)
+)
+monitor.start()
+
+# ... training runs here ...
+
+latest_history = monitor.power_history   # list of (timestamp, power_mw) tuples
+monitor.stop()
+```
+
+**Constructor parameters:**
+
+| Parameter | Type | Default | Description |
+|---|---|---|---|
+| `power_monitor` | `INA3221PowerMonitor \| None` | `None` | If provided, INA3221 readings augment tegrastats data |
+| `interval_ms` | `int` | `500` | tegrastats polling interval |
+| `wandb_run` | wandb run object | `None` | Unused internally (global `wandb.log` is called directly) |
+
+**Rolling power buffer:**
+
+Every sample where `VDD_IN_power_mw > 0` is appended to `power_history` as `(unix_timestamp, power_mw)`. The buffer is capped at 1000 entries (oldest are dropped). This buffer is used by `InferenceMetrics` to correlate power with an inference time window.
+
+## tegrastats output parsing
+
+`TegratsMonitor.parse_tegrastats()` applies regular expressions to each raw output line. The fields extracted are:
+
+<Tabs>
+  <Tab title="RAM">
+    ```
+    RAM 2345/7772MB  →  ram_used_mb, ram_total_mb, ram_usage_percent
+    ```
+
+    Pattern: `RAM (\d+)/(\d+)MB`
+
+    `ram_usage_percent` is computed as `(used / total) × 100`.
+  </Tab>
+  <Tab title="GPU">
+    ```
+    GR3D_FREQ 99%  →  gpu_usage_percent
+    ```
+
+    Pattern: `GR3D_FREQ (\d+)%`
+  </Tab>
+  <Tab title="CPU">
+    ```
+    CPU [25%@102,26%@102,24%@102,23%@102]  →  cpu_avg_percent
+    ```
+
+    Pattern: `CPU \[([\d%@,]+)\]` followed by extracting all `\d+%` values.
+
+    `cpu_avg_percent` is the arithmetic mean across all cores.
+  </Tab>
+  <Tab title="Temperature">
+    ```
+    Tdiode@45.5C  →  temperature_celsius
+    ```
+
+    Pattern: `(?:temp|Tdiode)@([\d.]+)C`
+  </Tab>
+  <Tab title="VDD_IN (fallback)">
+    ```
+    VDD_IN 3456mW  →  VDD_IN_power_mw
+    ```
+
+    Pattern: `VDD_IN (\d+)mW`
+
+    This field is only parsed when **no** `INA3221PowerMonitor` is attached. When INA3221 is available, its reading replaces the tegrastats VDD_IN value and adds the additional `VDD_CPU_GPU_CV` and `VDD_SOC` channels.
+  </Tab>
+</Tabs>
+
+In addition to tegrastats fields, each sample is augmented with:
+
+- **PyTorch GPU memory** — `gpu_memory_allocated_mb`, `gpu_memory_reserved_mb`, `gpu_memory_peak_mb` (via `torch.cuda`)
+- **CPU memory** — `cpu_memory_used_mb`, `cpu_memory_percent` (via `psutil`, skipped silently if not installed)
+
+## CLI flags
+
+Both flags are parsed in `Main.py` and passed to `TegratsMonitor`:
+
+```bash
+# Enable monitoring at 500 ms intervals (default)
+python Main.py --enable-hw-monitor --hw-interval-ms 500
+
+# Reduce interval for faster power sampling during short inference runs
+python Main.py --enable-hw-monitor --hw-interval-ms 100
+
+# Disable monitoring entirely (e.g., on a non-Jetson host)
+python Main.py --enable-hw-monitor=False
+```
+
+`Main.py` calls `subprocess.run(['which', 'tegrastats'])` before starting the monitor. If `tegrastats` is not found on `PATH`, the monitor is skipped and training continues without hardware metrics.
+
+## W&B metric names
+
+All metrics are logged under flat keys — there is no namespace prefix applied by `TegratsMonitor` itself. The keys logged per sample are:
+
+```
+ram_used_mb
+ram_total_mb
+ram_usage_percent
+gpu_usage_percent
+cpu_avg_percent
+temperature_celsius
+VDD_IN_power_mw              # from INA3221 or tegrastats fallback
+VDD_IN_voltage_mv            # INA3221 only
+VDD_IN_current_ma            # INA3221 only
+VDD_CPU_GPU_CV_power_mw      # INA3221 only
+VDD_CPU_GPU_CV_voltage_mv    # INA3221 only
+VDD_CPU_GPU_CV_current_ma    # INA3221 only
+VDD_SOC_power_mw             # INA3221 only
+VDD_SOC_voltage_mv           # INA3221 only
+VDD_SOC_current_ma           # INA3221 only
+gpu_memory_allocated_mb
+gpu_memory_reserved_mb
+gpu_memory_peak_mb
+cpu_memory_used_mb
+cpu_memory_percent
+```
+
+## Fallback behavior
+
+<Note>
+`TegratsMonitor` is designed to degrade gracefully on non-Jetson machines. If `tegrastats` is not on `PATH`, the subprocess raises `FileNotFoundError`, which is caught and logged as a warning. Training continues without any hardware metrics. The `INA3221PowerMonitor` similarly sets `hwmon_path = None` and returns empty dicts when the sysfs path is absent.
+</Note>
+
+The monitor thread is started as a **daemon thread** (`daemon=True`), so it is automatically killed when the main process exits — no explicit cleanup is needed in error paths. Calling `monitor.stop()` sends `SIGTERM` to the tegrastats subprocess and joins the thread with a two-second timeout.
+
+## Lifecycle in Main.py
+
+```python
+# After wandb.init() —————————————————————————————————————
+hw_monitor = None
+if args.enable_hw_monitor and TegratsMonitor:
+    result = subprocess.run(['which', 'tegrastats'], capture_output=True, timeout=2)
+    if result.returncode == 0:
+        power_monitor = INA3221PowerMonitor()
+        hw_monitor = TegratsMonitor(
+            power_monitor=power_monitor,
+            interval_ms=args.hw_interval_ms
+        )
+        hw_monitor.start()
+
+# ... training and evaluation ...
+
+# Before wandb.finish() ———————————————————————————————————
+if hw_monitor:
+    hw_monitor.stop()
+wandb_run.finish()
+```
+
+<Tip>
+For the most accurate power readings during very short inference runs, set `--hw-interval-ms 100` (10 Hz). The minimum recommended interval is 100 ms; going lower may cause `tegrastats` to produce malformed output lines.
+</Tip>

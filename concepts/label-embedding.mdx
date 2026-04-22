@@ -1,0 +1,138 @@
+---
+title: "Label embedding in Forward-Forward training"
+description: "How EdgeFF embeds class labels into input pixels for positive and negative samples. Covers grayscale (first 10 pixels) and RGB (per-channel) embedding strategies."
+---
+
+The Forward-Forward algorithm has no output loss to propagate backward, so it needs another mechanism to tell each layer whether a given input belongs to the correct class or not. EdgeFF solves this by writing the class label directly into the input pixels before each forward pass. Pixels that carry label information are placed at a fixed, known position — the first 10 pixels — so the network can learn to read them. During inference, those same pixel positions are set to a neutral constant so the classifier cannot shortcut on label information.
+
+## Why label embedding is necessary
+
+In standard training, the label enters the network only at the loss function after the full forward pass. In FF training, the label must be present during the forward pass itself because each layer's goodness objective is the only learning signal. Embedding the label into the input is the simplest way to make the correct (or incorrect) class visible to every layer without changing the network architecture.
+
+## Grayscale embedding (MNIST, Fashion-MNIST)
+
+Grayscale images are flattened to 784 values (28 × 28 pixels). The first 10 values of this vector are reserved for the label. For a one-hot encoding:
+
+- All 10 label pixels are zeroed first.
+- The pixel at index equal to the label value is set to `max_value` (default `10.0`).
+- The remaining 774 pixels carry the original image data unchanged.
+
+```python
+# overlay_y_on_x() from Train.py — grayscale branch
+else:
+    # For grayscale images: apply to first 10 pixels only
+    x_[:, :10] *= 0.0
+    x_[range(x.shape[0]), y] = max_value
+```
+
+For a batch of images, `x_[range(x.shape[0]), y]` is a vectorised index operation that sets position `y[i]` in sample `i` to `max_value` for every sample in the batch simultaneously.
+
+## Color image embedding (SVHN, CIFAR10)
+
+Color images are flattened channel-first to 3072 values (3 channels × 32 × 32 pixels). The same one-hot label is written into the first 10 pixels of **each** channel, so the label signal appears three times and cannot be suppressed by any single channel.
+
+| Channel | Label pixel positions |
+|---------|----------------------|
+| Red     | 0 – 9                |
+| Green   | 1024 – 1033          |
+| Blue    | 2048 – 2057          |
+
+```python
+# overlay_y_on_x() from Train.py — color branch
+if is_color:
+    # For RGB images: 3 channels × 32 × 32 = 3072 pixels
+    # Apply one-hot encoding to first 10 pixels of each channel
+    pixels_per_channel = x_.shape[1] // 3  # 1024 for 32×32 images
+
+    # Red channel (pixels 0-9)
+    x_[:, :10] *= 0.0
+    x_[range(x.shape[0]), y] = max_value
+
+    # Green channel (pixels 1024-1033)
+    x_[:, pixels_per_channel:pixels_per_channel+10] *= 0.0
+    x_[range(x.shape[0]), pixels_per_channel + y] = max_value
+
+    # Blue channel (pixels 2048-2057)
+    x_[:, 2*pixels_per_channel:2*pixels_per_channel+10] *= 0.0
+    x_[range(x.shape[0]), 2*pixels_per_channel + y] = max_value
+```
+
+## Neutral embedding for inference
+
+At inference time there is no label to embed. Setting those pixels to zero would give the network a misleading signal (zero looks like "class 0 absent"). Instead, EdgeFF writes `0.1` into every label pixel — a value that carries no class information but keeps the pixel range plausible.
+
+```python
+# overlay_on_x_neutral() from Train.py — grayscale branch
+else:
+    # For grayscale images
+    x_[:, :10] *= 0.0
+    x_[:, :10] = 0.1
+```
+
+```python
+# overlay_on_x_neutral() from Train.py — color branch
+if is_color:
+    # For RGB images: apply to first 10 pixels of each channel
+    pixels_per_channel = x_.shape[1] // 3  # 1024 for 32×32 images
+
+    # Red channel
+    x_[:, :10] *= 0.0
+    x_[:, :10] = 0.1
+
+    # Green channel
+    x_[:, pixels_per_channel:pixels_per_channel+10] *= 0.0
+    x_[:, pixels_per_channel:pixels_per_channel+10] = 0.1
+
+    # Blue channel
+    x_[:, 2*pixels_per_channel:2*pixels_per_channel+10] *= 0.0
+    x_[:, 2*pixels_per_channel:2*pixels_per_channel+10] = 0.1
+```
+
+Neutral embedding is also applied during Phase 2 (softmax training), so the softmax classifiers learn to operate on the same label-free distribution they will encounter at inference time.
+
+## Positive and negative sample creation
+
+A full training batch prepares three versions of each image:
+
+<Steps>
+  <Step title="Create positive samples">
+    Embed the true label. These samples should produce high goodness in every layer.
+
+    ```python
+    x_pos = overlay_y_on_x(x, y_true, max_value=10.0, is_color=False)
+    ```
+  </Step>
+  <Step title="Create negative samples">
+    Choose a random wrong label for each image and embed it. These samples should produce low goodness.
+
+    ```python
+    y_neg = torch.randint(0, 10, (x.shape[0],))
+    x_neg = overlay_y_on_x(x, y_neg, max_value=10.0, is_color=False)
+    ```
+  </Step>
+  <Step title="Create neutral samples (Phase 2 only)">
+    Replace label pixels with 0.1. These samples are used to train the softmax classifiers on label-free representations.
+
+    ```python
+    x_neutral = overlay_on_x_neutral(x, is_color=False)
+    ```
+  </Step>
+</Steps>
+
+## What happens with the wrong embedding
+
+<AccordionGroup>
+  <Accordion title="Using the true label during negative pass">
+    If `x_pos` is accidentally passed as the negative sample, both the positive and negative losses pull in the same direction and the layer receives no useful contrastive signal. Training converges to a trivial solution where goodness is near-threshold for all inputs.
+  </Accordion>
+  <Accordion title="Using the neutral embedding during representation training">
+    Without an embedded label, the positive and negative samples are identical from the layer's perspective. The contrastive loss becomes zero and no learning occurs in Phase 1.
+  </Accordion>
+  <Accordion title="Using a one-hot embedding during inference">
+    If the label pixels carry a class signal at inference, the network can use that signal to inflate goodness for the embedded class regardless of the image content. Predictions become dominated by the embedded label rather than the image, producing near-random accuracy.
+  </Accordion>
+</AccordionGroup>
+
+<Note>
+  The `max_value` parameter controls the magnitude of the one-hot signal. The default value of `10.0` is significantly larger than typical normalised pixel values (which range from 0 to 1 after standard normalisation), ensuring the label is detectable by the first layer. Lowering `max_value` weakens the label signal; increasing it risks overshadowing the image content in the early pixels.
+</Note>

@@ -1,0 +1,175 @@
+---
+title: "SoftmaxLayer — classification head"
+description: "API reference for SoftmaxLayer — EdgeFF's classification head that takes cumulative FF layer activations and outputs 10-class probabilities for early-exit inference."
+---
+
+`SoftmaxLayer` is the classification head attached to each depth of the Forward-Forward network. It receives the concatenated activations from all FF layers up to and including its paired depth, producing a 10-class probability distribution via a linear transform followed by softmax. A separate `SoftmaxLayer` exists at every depth, so the network can classify at any point in the pipeline — which is what enables early-exit inference.
+
+```python
+from Train import SoftmaxLayer
+
+# Depth-1 head: receives h₁ only (500 features)
+head1 = SoftmaxLayer(in_features=500, out_features=10)
+
+# Depth-2 head: receives [h₁ ‖ h₂] (1000 features)
+head2 = SoftmaxLayer(in_features=1000, out_features=10)
+```
+
+<Note>
+  `in_features` grows with depth. For a network with hidden dims `[500, 500]`,
+  the first head receives 500 features and the second receives 1000 (500 + 500).
+  `Net.__init__` computes these values automatically; you rarely need to
+  instantiate `SoftmaxLayer` directly.
+</Note>
+
+---
+
+## `__init__`
+
+```python
+SoftmaxLayer(in_features, out_features)
+```
+
+Constructs the classification head with Xavier-uniform weight initialization, an Adam optimizer, and cross-entropy loss.
+
+<ParamField path="in_features" type="int" required>
+  Total number of input features. Equals the sum of the hidden widths of all FF
+  layers from depth 1 up to and including this head's depth.
+
+  For a network with `dims = [784, d₁, d₂, ..., dₙ]`, the head at depth `k`
+  (0-indexed) receives `in_features = d₁ + d₂ + ... + d_{k+1}`.
+</ParamField>
+
+<ParamField path="out_features" type="int" required>
+  Number of output classes. Fixed at `10` in all current EdgeFF experiments
+  (MNIST, Fashion-MNIST, SVHN, CIFAR-10).
+</ParamField>
+
+**Fixed configuration**
+
+| Attribute    | Value                        | Description                                   |
+| ------------ | ---------------------------- | --------------------------------------------- |
+| `softmax_l`  | `nn.Linear(in, out)`         | Linear projection; Xavier-uniform initialized.|
+| `softmax`    | `nn.Softmax(dim=1)`          | Row-wise softmax over class logits.           |
+| `opt`        | `Adam(lr=0.03)`              | Optimizer for all parameters of this head.    |
+| `criterion`  | `nn.CrossEntropyLoss()`      | Loss function for supervised training.        |
+
+**Initialization detail**
+
+```python
+def __init__(self, in_features, out_features):
+    super().__init__()
+    self.softmax_l = nn.Linear(in_features, out_features)
+    nn.init.xavier_uniform_(self.softmax_l.weight)
+    self.softmax = torch.nn.Softmax(dim=1)
+    self.opt = Adam(self.parameters(), lr=0.03)
+    self.criterion = nn.CrossEntropyLoss()
+```
+
+<Tip>
+  Xavier uniform initialization keeps the variance of activations consistent
+  across layers at the start of training, which is particularly helpful here
+  because `in_features` varies significantly between heads.
+</Tip>
+
+---
+
+## `forward`
+
+```python
+SoftmaxLayer.forward(x) -> (torch.Tensor, torch.Tensor)
+```
+
+Applies the linear projection to the concatenated activations and returns both the raw logits and the softmax probabilities.
+
+<ParamField path="x" type="torch.Tensor" required>
+  Concatenated FF layer activations. Shape `(N, in_features)`.
+</ParamField>
+
+<ResponseField name="logits" type="torch.Tensor">
+  Raw (pre-softmax) class scores from the linear layer. Shape `(N, out_features)`.
+  Used as the input to `CrossEntropyLoss` during training.
+</ResponseField>
+
+<ResponseField name="softmax_output" type="torch.Tensor">
+  Class probability distribution after softmax. Shape `(N, out_features)`.
+  Used for confidence checking and final prediction via `.argmax(1)`.
+</ResponseField>
+
+**Implementation**
+
+```python
+def forward(self, x):
+    output_l = self.softmax_l(x)       # logits
+    output = self.softmax(output_l)    # probabilities
+    return output_l, output
+```
+
+<Note>
+  Both the logits (`output_l`) and the probabilities (`output`) are returned
+  because different callers need different values: training uses logits with
+  `CrossEntropyLoss`, while inference and confidence checking use probabilities.
+  Always unpack the tuple: `logits, probs = softmax_layer(x)`.
+</Note>
+
+---
+
+## `train`
+
+```python
+SoftmaxLayer.train(x, y)
+```
+
+Runs one supervised training step using cross-entropy loss. The method calls `forward` to get logits, computes the loss against the ground-truth labels, and applies a gradient update via Adam.
+
+<ParamField path="x" type="torch.Tensor" required>
+  Concatenated FF layer activations for the batch, produced by running
+  `x_neutral` through the FF layers up to this head's depth.
+  Shape `(batch_size, in_features)`.
+</ParamField>
+
+<ParamField path="y" type="torch.Tensor" required>
+  Integer class labels for the batch. Shape `(batch_size,)`.
+  `CrossEntropyLoss` expects raw integer targets, not one-hot vectors.
+</ParamField>
+
+**Implementation**
+
+```python
+def train(self, x, y):
+    self.opt.zero_grad()
+    yhat, _ = self.forward(x)   # logits only; probabilities discarded
+    loss = self.criterion(yhat, y)
+    loss.backward()
+    self.opt.step()
+```
+
+**Example**
+
+```python
+from Train import Net, SoftmaxLayer, overlay_on_x_neutral
+import torch
+
+# Typically called via Net.train_softmax_layer, not directly.
+# Direct usage example for a single head:
+head = SoftmaxLayer(in_features=500, out_features=10)
+
+# Build concatenated input (here: single-layer network, so input = h₁)
+x_neutral = overlay_on_x_neutral(x_batch)
+h1 = ff_layer.forward(x_neutral)
+
+head.train(h1, y_batch)
+```
+
+<Warning>
+  `train` updates only this head's parameters. The FF layers (`Layer` objects)
+  are not affected — they have their own optimizers and train separately in
+  Phase 1. Calling `SoftmaxLayer.train` does not modify any `Layer` weights.
+</Warning>
+
+<Tip>
+  In practice, always use `Net.train_softmax_layer` rather than calling each
+  `SoftmaxLayer.train` directly. `Net.train_softmax_layer` handles the
+  forward pass through all preceding FF layers and builds the correct
+  concatenated input for each head automatically.
+</Tip>

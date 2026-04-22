@@ -1,0 +1,191 @@
+---
+title: "Evaluate model accuracy and F1 score"
+description: "Use EdgeFF's evaluation functions to measure accuracy, F1 score, and error rate on train, validation, and test sets, with optional inference energy measurement."
+---
+
+After training, EdgeFF provides three symmetric evaluation functions — `eval_train_set`, `eval_val_set`, and `eval_test_set` — that run batched inference over a dataset and print accuracy, macro F1 score, and error rate to the terminal. If a hardware monitor is attached (e.g., on a Jetson device), you can instead call `eval_with_inference_measurement` to capture per-sample latency and energy alongside the accuracy metrics, and log everything to Weights & Biases.
+
+## Standard evaluation functions
+
+All three standard functions follow the same pattern: they split the dataset into chunks of 5,000 samples, call `model.predict_one_pass` on each chunk, then print results using `print_results`.
+
+<Tabs>
+  <Tab title="Train set">
+    ```python
+    from Evaluation import eval_train_set
+
+    eval_train_set(model, train_inputs, train_targets)
+    ```
+
+    Internally, `eval_train_set` computes the number of 5,000-sample batches dynamically from `len(targets)`, so it works regardless of dataset size.
+  </Tab>
+  <Tab title="Validation set">
+    ```python
+    from Evaluation import eval_val_set
+
+    eval_val_set(model, val_inputs, val_targets)
+    ```
+  </Tab>
+  <Tab title="Test set">
+    ```python
+    from Evaluation import eval_test_set
+
+    eval_test_set(model, test_inputs, test_targets)
+    ```
+  </Tab>
+</Tabs>
+
+### Expected terminal output
+
+Each function prints a bold set label followed by three metrics:
+
+```
+Results for the TRAIN set:
+    F1-score:  0.9823
+    Accuracy:  0.9827
+    Error: 0.017299994826316833
+```
+
+`print_results` computes F1 with `average='macro'` (equal weight per class) and accuracy via `sklearn.metrics.accuracy_score`. The error is `1 − mean(predictions == targets)` computed in PyTorch.
+
+<Note>
+  All three functions expect `inputs` and `targets` to already be on the correct device (CPU or CUDA). Move them before calling:
+
+  ```python
+  train_inputs = train_inputs.to(device)
+  train_targets = train_targets.to(device)
+  ```
+</Note>
+
+---
+
+## Eval-only mode with `--no-train`
+
+You can skip training entirely and run only the evaluation pipeline by passing `--no-train` to `Main.py`. The script loads the saved checkpoint from `model/temp_` and jumps straight to evaluation.
+
+```bash
+python Main.py --no-train --dataset MNIST --layers "784,200,200,10"
+```
+
+When `--no-train` is active, `Main.py` sets `job_type='evaluate'` in the W&B run and moves all model layers to the active device before evaluating:
+
+```python
+# From Main.py
+model = torch.load(os.path.split(os.path.realpath(__file__))[0] + '/model/' + name)
+if hasattr(model, 'device'):
+    model.device = device
+    for layer in model.layers:
+        layer.to(device)
+    for softmax_layer in model.softmax_layers:
+        softmax_layer.to(device)
+```
+
+The full evaluation sequence still runs: train set, test set, validation set, and the light inference analysis.
+
+---
+
+## Evaluation with inference measurement
+
+`eval_with_inference_measurement` is a drop-in replacement for the three standard functions when hardware monitoring is available. It accepts an optional `hw_monitor` argument (a `TegratsMonitor` instance) and measures per-sample latency and energy across all batches.
+
+```python
+from Evaluation import eval_with_inference_measurement
+
+results = eval_with_inference_measurement(
+    model,
+    inputs=test_inputs,
+    targets=test_targets,
+    hw_monitor=hw_monitor,   # None on non-Jetson machines
+    set_name='test',
+    batch_size=512,
+)
+```
+
+<Steps>
+  <Step title="Batch loop">
+    The function splits `inputs` into `ceil(num_samples / batch_size)` batches. For each batch it optionally calls `hw_monitor.start_inference_measurement()` before inference and `hw_monitor.stop_inference_measurement(batch_size)` after.
+  </Step>
+  <Step title="Accuracy metrics">
+    After all batches, it computes accuracy, macro F1, and error using scikit-learn and PyTorch, and prints them:
+
+    ```
+    Results for the TEST set:
+        F1-score: 0.9814
+        Accuracy: 0.9819
+        Error: 0.018100023269653320
+    ```
+  </Step>
+  <Step title="Inference metrics (Jetson only)">
+    If `hw_monitor` returned data, the function averages per-batch metrics and prints:
+
+    ```
+    Inference Metrics for TEST set:
+        Latency per sample: 0.0312 ms
+        Energy per sample: 0.0004 mJ
+        Average power: 3241.50 mW
+    ```
+  </Step>
+  <Step title="Return value">
+    The function returns a flat dictionary ready to pass to `wandb.log`:
+
+    ```python
+    {
+        'test/accuracy': 0.9819,
+        'test/f1_score': 0.9814,
+        'test/error': 0.0181,
+        # present only when hw_monitor provided:
+        'test/inference_latency_per_sample_ms': 0.0312,
+        'test/inference_energy_per_sample_mj': 0.0004,
+        'test/inference_avg_power_mw': 3241.50,
+        'test/inference_memory_mb': 124.8,
+        'test/inference_total_latency_ms': 312.0,
+        'test/inference_total_energy_mj': 4.0,
+    }
+    ```
+  </Step>
+</Steps>
+
+---
+
+## Metrics logged to W&B
+
+`Main.py` logs the dictionary returned by `eval_with_inference_measurement` directly to W&B using `wandb_run.log(metrics)`. When no hardware monitor is present, the three standard evaluation functions print to the terminal only — they do not log to W&B.
+
+In addition, `Main.py` always logs a final summary after evaluation completes:
+
+```python
+final_metrics = {
+    'final/train_accuracy_sample': ...,   # sampled from --final-train-sample rows
+    'final/val_accuracy_sample':   ...,   # sampled from --final-val-sample rows
+    'final/test_accuracy':         ...,   # full test set
+}
+wandb_run.log(final_metrics)
+```
+
+<Tip>
+  The `final/` prefix metrics are always logged regardless of whether a hardware monitor is present, making them a reliable baseline for comparing sweep runs.
+</Tip>
+
+---
+
+## Reference
+
+<Accordion title="print_results(labels_vec, predictions_vec)">
+  Computes and prints macro F1 and accuracy.
+
+  ```python
+  from sklearn.metrics import f1_score, accuracy_score
+
+  def print_results(labels_vec, predictions_vec):
+      f1_performance = f1_score(labels_vec, predictions_vec, average='macro')
+      acc_performance = accuracy_score(labels_vec, predictions_vec)
+      print("\tF1-score: ", f1_performance)
+      print("\tAccuracy: ", acc_performance)
+  ```
+
+  Both `labels_vec` and `predictions_vec` should be NumPy arrays. All three standard evaluation functions call `targets.detach().cpu().numpy()` before passing to this function.
+</Accordion>
+
+<Accordion title="batch_size defaults">
+  The three standard functions use a hardcoded `batch_size = 5000`. `eval_with_inference_measurement` defaults to `min(5000, num_samples)` but accepts an explicit `batch_size` argument — useful when profiling at fixed batch sizes for throughput analysis.
+</Accordion>

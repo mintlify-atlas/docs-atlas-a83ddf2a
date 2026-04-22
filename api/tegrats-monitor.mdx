@@ -1,0 +1,226 @@
+---
+title: "TegratsMonitor — Jetson hardware monitor"
+description: "API reference for TegratsMonitor, which collects GPU usage, CPU load, RAM, temperature, and power readings from NVIDIA Jetson devices in a background thread."
+---
+
+`TegratsMonitor` wraps the `tegrastats` command-line utility that ships with JetPack on NVIDIA Jetson devices. It launches `tegrastats` as a subprocess in a daemon background thread, parses each output line into a structured metrics dictionary, optionally enriches those metrics with direct INA3221 power sensor readings, and logs everything to Weights & Biases. It also supports bracketed inference measurement: calling `start_inference_measurement` before a forward pass and `stop_inference_measurement` after returns an energy-and-latency summary for that pass via `InferenceMetrics`.
+
+<Warning>
+  `TegratsMonitor` only functions on NVIDIA Jetson devices where the `tegrastats` binary is available. On non-Jetson hardware, `start()` prints a warning and the background thread exits immediately without raising an exception. All measurement methods return `None` gracefully in this case.
+</Warning>
+
+---
+
+## Constructor
+
+### `__init__`
+
+```python tegrats_monitor.py
+class TegratsMonitor:
+    def __init__(self, power_monitor=None, interval_ms=500, wandb_run=None):
+        self.running = False
+        self.thread = None
+        self.process = None
+        self.power_monitor = power_monitor
+        self.interval_ms = interval_ms
+        self.wandb_run = wandb_run
+        self.inference_metrics = None
+        self.power_history = []
+        self.max_history_size = 1000
+```
+
+<ParamField path="power_monitor" type="INA3221PowerMonitor" default="None">
+  An `INA3221PowerMonitor` instance. When provided, the monitor loop calls `get_power_metrics()` on every tick and merges the result with the tegrastats metrics before logging. When `None`, power is read from the `VDD_IN` field in the tegrastats text output as a fallback.
+</ParamField>
+
+<ParamField path="interval_ms" type="int" default="500">
+  Polling interval passed to `tegrastats --interval`. Lower values give finer-grained power samples for energy calculations, at the cost of slightly higher CPU overhead. The default of 500 ms matches the tegrastats default.
+</ParamField>
+
+<ParamField path="wandb_run" type="wandb.Run" default="None">
+  An active wandb run. Accepted for API consistency but the current implementation calls `wandb.log(metrics)` directly (global wandb state) rather than using this parameter. Pass the run object anyway for forward compatibility.
+</ParamField>
+
+---
+
+## Methods
+
+### `start`
+
+Launches the background monitoring thread. The thread is created as a daemon thread, so it will not block process exit. Calling `start()` on an already-running monitor is a no-op.
+
+```python tegrats_monitor.py
+def start(self):
+    if self.running:
+        return
+    self.running = True
+    self.thread = threading.Thread(target=self.monitor_loop, daemon=True)
+    self.thread.start()
+    print("Started tegrastats monitoring")
+```
+
+Call `start()` once before beginning any training or evaluation loop. The thread begins populating `self.power_history` immediately.
+
+---
+
+### `stop`
+
+Terminates the `tegrastats` subprocess and joins the background thread with a 2-second timeout. After `stop()` returns, no further metrics are collected or logged.
+
+```python tegrats_monitor.py
+def stop(self):
+    self.running = False
+    if self.process:
+        self.process.terminate()
+        self.process.wait()
+    if self.thread:
+        self.thread.join(timeout=2)
+    print("Stopped tegrastats monitoring")
+```
+
+Always call `stop()` after evaluation completes to release the subprocess handle and thread resources.
+
+---
+
+### `start_inference_measurement`
+
+Creates a fresh `InferenceMetrics` object, records the current timestamp as `start_time`, and seeds it with any power samples already in `self.power_history`. The `InferenceMetrics` object is stored as `self.inference_metrics` so that the background thread automatically appends new power samples to it until `stop_inference_measurement` is called.
+
+```python tegrats_monitor.py
+def start_inference_measurement(self):
+    self.inference_metrics = InferenceMetrics()
+    self.inference_metrics.start_time = time.time()
+    # Seed with recent power history
+    for timestamp, power_mw in self.power_history:
+        self.inference_metrics.add_power_sample(timestamp, power_mw)
+    return self.inference_metrics
+```
+
+#### Return value
+
+<ResponseField name="inference_metrics" type="InferenceMetrics">
+  The newly created `InferenceMetrics` instance. You can hold a reference to it, but in the typical usage pattern you only need the dict returned by `stop_inference_measurement`.
+</ResponseField>
+
+---
+
+### `stop_inference_measurement`
+
+Records `end_time` on the active `InferenceMetrics` object, calls `calculate_metrics(batch_size)` to compute energy and latency, resets `self.inference_metrics` to `None`, and returns the metrics dictionary. Returns `None` if no measurement was started.
+
+```python tegrats_monitor.py
+def stop_inference_measurement(self, batch_size):
+    if not self.inference_metrics:
+        return None
+    self.inference_metrics.end_time = time.time()
+    metrics = self.inference_metrics.calculate_metrics(batch_size)
+    self.inference_metrics = None  # Reset for next measurement
+    return metrics
+```
+
+<ParamField path="batch_size" type="int" required>
+  The number of samples in the inference batch that was just executed. Used to compute per-sample energy and latency metrics.
+</ParamField>
+
+#### Return value
+
+<ResponseField name="metrics" type="dict or None">
+  Returns `None` if `start_inference_measurement` was never called, or if no power samples were recorded. Otherwise returns the full metrics dictionary from `InferenceMetrics.calculate_metrics`. See the [InferenceMetrics](/api/inference-metrics) reference for the complete key listing.
+</ResponseField>
+
+#### Typical usage pattern
+
+```python
+# Start monitor before evaluation loop
+hw_monitor = TegratsMonitor(power_monitor=INA3221PowerMonitor(), interval_ms=500)
+hw_monitor.start()
+
+for batch in batches:
+    hw_monitor.start_inference_measurement()
+    predictions = model.predict_one_pass(batch, batch_size=len(batch))
+    batch_metrics = hw_monitor.stop_inference_measurement(len(batch))
+    if batch_metrics:
+        wandb.log(batch_metrics)
+
+hw_monitor.stop()
+```
+
+---
+
+### `parse_tegrastats`
+
+Parses a single line of `tegrastats` text output into a metrics dictionary. Called internally by the background monitor loop on every line emitted by the subprocess.
+
+```python tegrats_monitor.py
+def parse_tegrastats(self, line):
+    metrics = {}
+
+    ram_match = re.search(r'RAM (\d+)/(\d+)MB', line)
+    if ram_match:
+        metrics['ram_used_mb'] = int(ram_match.group(1))
+        metrics['ram_total_mb'] = int(ram_match.group(2))
+        metrics['ram_usage_percent'] = (
+            int(ram_match.group(1)) / int(ram_match.group(2))
+        ) * 100
+
+    gpu_match = re.search(r'GR3D_FREQ (\d+)%', line)
+    if gpu_match:
+        metrics['gpu_usage_percent'] = int(gpu_match.group(1))
+
+    cpu_match = re.search(r'CPU \[([\d%@,]+)\]', line)
+    if cpu_match:
+        cpu_values = re.findall(r'(\d+)%', cpu_match.group(1))
+        if cpu_values:
+            metrics['cpu_avg_percent'] = (
+                sum(int(v) for v in cpu_values) / len(cpu_values)
+            )
+
+    temp_match = re.search(r'(?:temp|Tdiode)@([\d.]+)C', line)
+    if temp_match:
+        metrics['temperature_celsius'] = float(temp_match.group(1))
+
+    if not self.power_monitor:
+        power_match = re.search(r'VDD_IN (\d+)mW', line)
+        if power_match:
+            metrics['VDD_IN_power_mw'] = int(power_match.group(1))
+
+    return metrics
+```
+
+<ParamField path="line" type="str" required>
+  A single line of text from the `tegrastats` process stdout, stripped of leading/trailing whitespace.
+</ParamField>
+
+#### Return value
+
+<ResponseField name="metrics" type="dict">
+  A flat dictionary containing whichever fields were successfully parsed from the line. Keys are a subset of the following:
+
+  <Expandable title="Parsed metric keys">
+    <ResponseField name="ram_used_mb" type="int">
+      RAM currently in use, in megabytes.
+    </ResponseField>
+    <ResponseField name="ram_total_mb" type="int">
+      Total available RAM, in megabytes.
+    </ResponseField>
+    <ResponseField name="ram_usage_percent" type="float">
+      `ram_used_mb / ram_total_mb * 100`.
+    </ResponseField>
+    <ResponseField name="gpu_usage_percent" type="int">
+      GPU utilization percentage reported by the `GR3D_FREQ` field.
+    </ResponseField>
+    <ResponseField name="cpu_avg_percent" type="float">
+      Average utilization across all CPU cores.
+    </ResponseField>
+    <ResponseField name="temperature_celsius" type="float">
+      Die temperature read from the `temp` or `Tdiode` field.
+    </ResponseField>
+    <ResponseField name="VDD_IN_power_mw" type="int">
+      Total board power in milliwatts from the tegrastats text field. Only present when `power_monitor` is `None`; otherwise INA3221 readings take precedence.
+    </ResponseField>
+  </Expandable>
+</ResponseField>
+
+<Note>
+  Not all fields are present in every tegrastats line. Missing fields are simply absent from the returned dict rather than set to `None` or `0`. Your code should use `.get(key, default)` when reading values from this dict.
+</Note>

@@ -1,97 +1,74 @@
 ---
-title: "Introduction"
-description: "Welcome to the new home for your documentation"
+title: "EdgeFF: Forward-Forward Learning for Edge AI"
+description: "EdgeFF trains neural networks using the Forward-Forward algorithm — no backpropagation — with W&B experiment tracking and per-sample energy profiling on NVIDIA Jetson devices."
 ---
 
-## Setting up
+EdgeFF is a research framework implementing Geoffrey Hinton's Forward-Forward (FF) algorithm — a biologically-inspired alternative to backpropagation that trains each layer independently using positive and negative data passes. It supports MNIST, Fashion-MNIST, SVHN, and CIFAR10 datasets, integrates with Weights & Biases for experiment tracking, and includes hardware monitoring for measuring inference energy consumption and latency on NVIDIA Jetson edge devices.
 
-Get your documentation site up and running in minutes.
-
-<Card
-  title="Start here"
-  icon="rocket"
-  href="/quickstart"
-  horizontal
->
-  Follow our three step quickstart guide.
-</Card>
-
-## Make it yours
-
-Design a docs site that looks great and empowers your users.
-
-<Columns cols={2}>
-  <Card
-    title="Edit locally"
-    icon="pen-to-square"
-    href="/development"
-  >
-    Edit your docs locally and preview them in real time.
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Train your first Forward-Forward model on MNIST in minutes
   </Card>
-  <Card
-    title="Customize your site"
-    icon="palette"
-    href="/essentials/settings"
-  >
-    Customize the design and colors of your site to match your brand.
+  <Card title="Core Concepts" icon="brain" href="/concepts/forward-forward-algorithm">
+    Understand how the Forward-Forward algorithm works
   </Card>
-    <Card
-    title="Set up navigation"
-    icon="map"
-    href="/essentials/navigation"
-  >
-    Organize your docs to help users find what they need and succeed with your product.
+  <Card title="Training Guide" icon="graduation-cap" href="/training/overview">
+    Configure training, datasets, and hyperparameter sweeps
   </Card>
-  <Card
-    title="API documentation"
-    icon="terminal"
-    href="/api-reference/introduction"
-  >
-    Auto-generate API documentation from OpenAPI specifications.
+  <Card title="Edge Deployment" icon="microchip" href="/edge/jetson-setup">
+    Deploy and profile models on NVIDIA Jetson devices
   </Card>
-</Columns>
+</CardGroup>
 
-## Create beautiful pages
+## What is EdgeFF?
 
-Everything you need to create world-class documentation.
+Unlike conventional deep learning that trains neural networks via backpropagation (computing error gradients through the entire network), EdgeFF uses the Forward-Forward algorithm where each layer is trained locally using two forward passes — one on real ("positive") data and one on synthetic ("negative") data. This makes it especially suitable for edge environments where memory and compute are constrained.
 
-<Columns cols={2}>
-  <Card
-    title="Write with MDX"
-    icon="pen-fancy"
-    href="/essentials/markdown"
-  >
-    Use MDX to style your docs pages.
+<CardGroup cols={2}>
+  <Card title="Forward-Forward Algorithm" icon="arrows-left-right" href="/concepts/forward-forward-algorithm">
+    How layers train using goodness scores without backprop
   </Card>
-  <Card
-    title="Code samples"
-    icon="code"
-    href="/essentials/code"
-  >
-    Add sample code to demonstrate how to use your product.
+  <Card title="Early-Exit Inference" icon="bolt" href="/concepts/early-exit-inference">
+    Stop inference early when confidence is high enough
   </Card>
-  <Card
-    title="Images"
-    icon="image"
-    href="/essentials/images"
-  >
-    Display images and other media.
+  <Card title="Energy Profiling" icon="battery-half" href="/edge/energy-profiling">
+    Measure per-sample energy consumption in millijoules
   </Card>
-  <Card
-    title="Reusable snippets"
-    icon="recycle"
-    href="/essentials/reusable-snippets"
-  >
-    Write once and reuse across your docs.
+  <Card title="API Reference" icon="code" href="/api/net">
+    Full reference for all classes and functions
   </Card>
-</Columns>
+</CardGroup>
 
-## Need inspiration?
+## Get started
 
-<Card
-  title="See complete examples"
-  icon="stars"
-  href="https://mintlify.com/customers"
->
-  Browse our showcase of exceptional documentation sites.
-</Card>
+<Steps>
+  <Step title="Install dependencies">
+    Clone the repository and install Python dependencies using `uv` or `pip`.
+    ```bash
+    git clone https://github.com/aliphys/EdgeFF.git
+    cd EdgeFF
+    pip install torch torchvision wandb matplotlib pandas scikit-learn python-dotenv
+    ```
+  </Step>
+  <Step title="Configure Weights & Biases">
+    Copy `.env.example` to `.env` and add your W&B API key for experiment tracking.
+    ```bash
+    cp .env.example .env
+    # Edit .env and set WANDB_API_KEY=your-key-here
+    ```
+  </Step>
+  <Step title="Train your first model">
+    Run the main training script with a simple 3-layer architecture on MNIST.
+    ```bash
+    cd exploratory/Refractoring_gpu
+    python Main.py --layers "784,200,200,10" --rep-epochs 10 --softmax-epochs 10 --dataset MNIST
+    ```
+  </Step>
+  <Step title="Evaluate and analyze">
+    View results in your Weights & Biases dashboard, or run the analysis script to generate throughput and energy heatmaps.
+  </Step>
+</Steps>
+
+<Note>
+  Hardware energy profiling requires an NVIDIA Jetson Orin device with `tegrastats` and the INA3221 power monitor. On standard hardware, the system automatically falls back to software-only mode.
+</Note>
